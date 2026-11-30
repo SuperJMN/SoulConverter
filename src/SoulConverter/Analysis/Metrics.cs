@@ -15,16 +15,18 @@ internal static class Metrics
     private const int SpectrogramBins = 512;
 
     /// <summary>The metric set of one conversion, keyed by what the report calls each side.</summary>
-    public static JsonObject Compare(RenderedAudio source, RenderedAudio target, string sourceKey, string targetKey)
+    public static JsonObject Compare(RenderedAudio source, RenderedAudio target, string sourceKey, string targetKey, int[]? toneMapping = null)
     {
         var sourceRms = Rms(source.Samples);
         var targetRms = Rms(target.Samples);
         var channels = new JsonObject();
-        foreach (var name in TimelineSynth.VoiceNames)
+        for (var index = 0; index < TimelineSynth.VoiceNames.Length; index++)
         {
-            channels[name] = PitchStats(
-                source.Frequencies.GetValueOrDefault(name) ?? [],
-                target.Frequencies.GetValueOrDefault(name) ?? [],
+            var targetName = TimelineSynth.VoiceNames[index];
+            var sourceName = index < 3 && toneMapping is not null ? TimelineSynth.VoiceNames[toneMapping[index]] : targetName;
+            channels[targetName] = PitchStats(
+                source.Frequencies.GetValueOrDefault(sourceName) ?? [],
+                target.Frequencies.GetValueOrDefault(targetName) ?? [],
                 sourceKey,
                 targetKey);
         }

@@ -16,9 +16,13 @@ internal static class NesWriter
 {
     private const double CpuHz = VgmWriter.NesClockHz;
     private const double NoiseWarnCents = 200.0;
+    private const double GainCapPercentile = 95.0;
+    private const double TriangleLoudnessWeight = 1.5;
+    private const double TriangleVariationWeight = 1.0;
 
     public static ChipWriteResult Write(MusicalTimeline timeline, ConversionOptions options)
     {
+        var (toneMapping, volumeGain) = PlanAssignment(timeline);
         var writes = new List<RegisterWrite>();
         var stats = new Stats();
         var pulses = new[] { new Channel(), new Channel() };
@@ -42,16 +46,20 @@ internal static class NesWriter
                 }
             }
 
-            if (!statusWritten && (frame.Tone1.Addressed || frame.Tone2.Addressed || frame.Tone3.Addressed || frame.Noise.Addressed))
+            var pulse1Voice = frame.Tone(toneMapping[0]);
+            var pulse2Voice = frame.Tone(toneMapping[1]);
+            var triangleVoice = frame.Tone(toneMapping[2]);
+
+            if (!statusWritten && (pulse1Voice.Addressed || pulse2Voice.Addressed || triangleVoice.Addressed || frame.Noise.Addressed))
             {
                 writes.Add(new RegisterWrite(sample, 0x15, 0x0F));
                 statusWritten = true;
             }
 
-            UpdatePulse(writes, sample, 0x00, pulses[0], frame.Tone1, stats);
-            UpdatePulse(writes, sample, 0x04, pulses[1], frame.Tone2, stats);
-            UpdateTriangle(writes, sample, triangle, frame.Tone3, stats);
-            UpdateNoise(writes, sample, noise, frame.Noise, stats);
+            UpdatePulse(writes, sample, 0x00, pulses[0], pulse1Voice, volumeGain, stats);
+            UpdatePulse(writes, sample, 0x04, pulses[1], pulse2Voice, volumeGain, stats);
+            UpdateTriangle(writes, sample, triangle, triangleVoice, stats);
+            UpdateNoise(writes, sample, noise, frame.Noise, volumeGain, stats);
         }
 
         var writer = new VgmWriter(SoundChip.Nes2A03);
@@ -71,6 +79,7 @@ internal static class NesWriter
             Vgm = vgm,
             Silent = !timeline.Frames.Any(frame => frame.AnyVoicePlaying),
             RegisterWrites = writes.Count,
+            ToneMapping = toneMapping,
         };
         result.Output["loop_sample"] = timeline.LoopSample;
 
@@ -81,15 +90,16 @@ internal static class NesWriter
             noiseCents[index.ToString(CultureInfo.InvariantCulture)] = Math.Round(cents, 1);
         }
 
-        var names = timeline.Source == SoundChip.GameBoyDmg
-            ? ("DMG CH1", "DMG CH2", "DMG CH3", "DMG CH4")
-            : ("tone 0", "tone 1", "tone 2", "noise");
+        string[] toneNames = timeline.Source == SoundChip.GameBoyDmg
+            ? ["DMG CH1", "DMG CH2", "DMG CH3"]
+            : ["tone 0", "tone 1", "tone 2"];
+        var noiseName = timeline.Source == SoundChip.GameBoyDmg ? "DMG CH4" : "noise";
         result.Sections["mapping"] = new JsonObject
         {
-            ["pulse1"] = $"{names.Item1} -> NES pulse 1",
-            ["pulse2"] = $"{names.Item2} -> NES pulse 2",
-            ["wave"] = $"{names.Item3} -> NES triangle; its waveform and volume are approximated",
-            ["noise"] = $"{names.Item4} -> NES noise",
+            ["pulse1"] = $"{toneNames[toneMapping[0]]} -> NES pulse 1",
+            ["pulse2"] = $"{toneNames[toneMapping[1]]} -> NES pulse 2",
+            ["wave"] = $"{toneNames[toneMapping[2]]} -> NES triangle; its waveform and volume are approximated",
+            ["noise"] = $"{noiseName} -> NES noise",
             ["wave_ram_writes"] = log.Chip == SoundChip.GameBoyDmg ? log.Writes.Count(write => write.Register >= GameBoy.WaveRamBase) : 0,
             ["volume_updates"] = stats.VolumeUpdates,
             ["pulse_period_updates"] = stats.PulsePeriods,
@@ -98,11 +108,12 @@ internal static class NesWriter
             ["noise_error_cents"] = noiseCents,
         };
 
-        if (timeline.Frames.Any(frame => frame.Tone3.Playing))
+        var triangleSource = toneMapping[2];
+        if (timeline.Frames.Any(frame => frame.Tone(triangleSource).Playing))
         {
             result.Warnings.Add(timeline.Source == SoundChip.GameBoyDmg
                 ? new ConversionWarning(WarningCodes.Timbre, "The Game Boy wave table has no NES equivalent; it plays with the fixed 2A03 triangle waveform, at one volume.")
-                : new ConversionWarning(WarningCodes.Timbre, "The third tone plays on the 2A03 triangle, which has its own waveform and no volume control."));
+                : new ConversionWarning(WarningCodes.Timbre, $"SN76489 tone {triangleSource} plays on the 2A03 triangle, which has its own waveform and no volume control."));
         }
 
         if (timeline.Source == SoundChip.Sn76489 && timeline.Frames.Any(frame => frame.Noise is { Playing: true, Short: true }))
@@ -137,7 +148,7 @@ internal static class NesWriter
         }
     }
 
-    private static void UpdatePulse(List<RegisterWrite> writes, int sample, int register, Channel channel, ToneVoice voice, Stats stats)
+    private static void UpdatePulse(List<RegisterWrite> writes, int sample, int register, Channel channel, ToneVoice voice, double volumeGain, Stats stats)
     {
         if (!voice.Addressed)
         {
@@ -145,7 +156,7 @@ internal static class NesWriter
         }
 
         var period = voice.FrequencyHz > 0 ? Period(voice.FrequencyHz, 16.0) : channel.Period ?? 0x7FF;
-        var control = (voice.Duty << 6) | 0x30 | (voice.Playing ? Math.Clamp(voice.Volume, 0, 15) : 0);
+        var control = (voice.Duty << 6) | 0x30 | ScaledVolume(voice.Playing, voice.Volume, voice.LinearLevel, volumeGain);
         if (voice.Retriggered || (voice.Playing && !channel.Keyed))
         {
             writes.Add(new RegisterWrite(sample, register, control));
@@ -222,7 +233,7 @@ internal static class NesWriter
         }
     }
 
-    private static void UpdateNoise(List<RegisterWrite> writes, int sample, Channel channel, NoiseVoice voice, Stats stats)
+    private static void UpdateNoise(List<RegisterWrite> writes, int sample, Channel channel, NoiseVoice voice, double volumeGain, Stats stats)
     {
         if (!voice.Addressed)
         {
@@ -231,7 +242,7 @@ internal static class NesWriter
 
         var (index, cents) = NearestNoise(voice.ClockRateHz);
         var noise = index | (voice.Short ? 0x80 : 0);
-        var control = 0x30 | (voice.Playing ? Math.Clamp(voice.Volume, 0, 15) : 0);
+        var control = 0x30 | ScaledVolume(voice.Playing, voice.Volume, voice.LinearLevel, volumeGain);
         if (voice.Retriggered || (voice.Playing && !channel.Keyed))
         {
             writes.Add(new RegisterWrite(sample, 0x0C, control));
@@ -259,6 +270,126 @@ internal static class NesWriter
             stats.NoisePeriods++;
             stats.NoiseErrorCents[index] = cents;
         }
+    }
+
+    // All three SN76489 tones are identical square waves, whereas the 2A03 triangle has no volume
+    // control, a fixed loud output (roughly equal to a full-scale pulse), and half the pitch
+    // resolution. Assignment is static for the whole log so voices keep a consistent timbre. When
+    // at most two tones sound anywhere in the log, keep them on the two pulses; when all three
+    // sound, place the lowest, loudest, steadiest voice on the triangle and lift the pulses and
+    // noise to match its fixed level, capped at the 95th percentile so only isolated peaks clip.
+    private static (int[] ToneMapping, double VolumeGain) PlanAssignment(MusicalTimeline timeline)
+    {
+        if (timeline.Source != SoundChip.Sn76489)
+        {
+            return ([0, 1, 2], 1.0);
+        }
+
+        var frequencies = new[] { new List<double>(), new List<double>(), new List<double>() };
+        var levels = new[] { new List<double>(), new List<double>(), new List<double>() };
+        var noiseLevels = new List<double>();
+        foreach (var frame in timeline.Frames)
+        {
+            for (var channel = 0; channel < 3; channel++)
+            {
+                var tone = frame.Tone(channel);
+                if (tone.Playing && tone.FrequencyHz > 0)
+                {
+                    frequencies[channel].Add(tone.FrequencyHz);
+                    levels[channel].Add(tone.LinearLevel);
+                }
+            }
+
+            if (frame.Noise.Playing && frame.Noise.LinearLevel > 0)
+            {
+                noiseLevels.Add(frame.Noise.LinearLevel);
+            }
+        }
+
+        var active = Enumerable.Range(0, 3).Where(channel => levels[channel].Count > 0).ToArray();
+        if (active.Length <= 2)
+        {
+            if (!active.Contains(2))
+            {
+                return ([0, 1, 2], 1.0);
+            }
+
+            if (active.Contains(0))
+            {
+                return ([0, 2, 1], 1.0);
+            }
+
+            if (active.Contains(1))
+            {
+                return ([1, 2, 0], 1.0);
+            }
+
+            return ([2, 0, 1], 1.0);
+        }
+
+        var rms = new double[3];
+        var medianHz = new double[3];
+        var variation = new double[3];
+        for (var channel = 0; channel < 3; channel++)
+        {
+            var channelLevels = levels[channel];
+            var mean = channelLevels.Average();
+            var meanSq = channelLevels.Average(level => level * level);
+            var variance = channelLevels.Average(level => (level - mean) * (level - mean));
+            rms[channel] = Math.Sqrt(meanSq);
+            variation[channel] = mean > 0 ? Math.Sqrt(variance) / mean : 0.0;
+            frequencies[channel].Sort();
+            medianHz[channel] = frequencies[channel][frequencies[channel].Count / 2];
+        }
+
+        var maxRms = rms.Max();
+        var triangleChannel = 2;
+        var bestScore = double.PositiveInfinity;
+        for (var channel = 0; channel < 3; channel++)
+        {
+            var score = Math.Log2(medianHz[channel])
+                - (TriangleLoudnessWeight * Math.Log2(rms[channel] / maxRms))
+                + (TriangleVariationWeight * variation[channel]);
+
+            // Tie-break toward higher channel indices so identical voices keep [0, 1, 2].
+            if (score <= bestScore + 1e-6)
+            {
+                bestScore = score;
+                triangleChannel = channel;
+            }
+        }
+
+        var pulseChannels = Enumerable.Range(0, 3).Where(channel => channel != triangleChannel).ToArray();
+        int[] mapping = [pulseChannels[0], pulseChannels[1], triangleChannel];
+
+        var otherLevels = new List<double>(levels[pulseChannels[0]].Count + levels[pulseChannels[1]].Count + noiseLevels.Count);
+        otherLevels.AddRange(levels[pulseChannels[0]]);
+        otherLevels.AddRange(levels[pulseChannels[1]]);
+        otherLevels.AddRange(noiseLevels);
+        if (otherLevels.Count == 0 || rms[triangleChannel] <= 0)
+        {
+            return (mapping, 1.0);
+        }
+
+        var idealGain = 1.0 / rms[triangleChannel];
+        var capLevel = Percentile(otherLevels, GainCapPercentile);
+        var maxSafeGain = capLevel > 0 ? 1.0 / capLevel : idealGain;
+        var gain = Math.Max(1.0, Math.Min(idealGain, maxSafeGain));
+        return (mapping, gain);
+    }
+
+    // Without boost, keep the source's 0-15 volume as-is; when boosting, scale the unquantised
+    // linear level so quiet 2 dB PSG steps stay distinct instead of double-rounding.
+    private static int ScaledVolume(bool playing, int volume, double linearLevel, double gain) =>
+        !playing ? 0 : gain <= 1.0 ? Math.Clamp(volume, 0, 15) : Math.Clamp((int)Math.Round(15.0 * linearLevel * gain), 1, 15);
+
+    private static double Percentile(List<double> values, double percent)
+    {
+        values.Sort();
+        var rank = percent / 100.0 * (values.Count - 1);
+        var lower = (int)Math.Floor(rank);
+        var upper = Math.Min(lower + 1, values.Count - 1);
+        return values[lower] + ((rank - lower) * (values[upper] - values[lower]));
     }
 
     // The 2A03 timer value of a frequency: cpu / (divider * (period + 1)).

@@ -20,6 +20,12 @@ internal sealed class ChipWriteResult
 
     /// <summary>The writer's own entries of the report's <c>output</c> section.</summary>
     public JsonObject Output { get; } = [];
+
+    /// <summary>
+    /// Source tone index (0-2) assigned to each target tone slot (0-2), or null for the default
+    /// positional [0, 1, 2] assignment.
+    /// </summary>
+    public int[]? ToneMapping { get; init; }
 }
 
 /// <summary>

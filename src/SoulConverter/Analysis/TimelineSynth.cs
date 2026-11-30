@@ -62,7 +62,7 @@ internal static class TimelineSynth
                 else
                 {
                     phases[channel] = Oscillators.WaveBlock(span, phases[channel], tone.FrequencyHz, SquareTable);
-                    scale = tone.Volume;
+                    scale = tone.LinearLevel * 15.0;
                 }
 
                 if (tone.Playing)
@@ -78,10 +78,11 @@ internal static class TimelineSynth
             phases[3] = Oscillators.NoiseBlock(span, phases[3], frame.Noise.ClockRateHz, frame.Noise.Short ? NoiseShort : NoiseLong);
             if (frame.Noise.Playing)
             {
+                var noiseScale = frame.Noise.LinearLevel * 15.0;
                 var target = noise.AsSpan(start, count);
                 for (var offset = 0; offset < count; offset++)
                 {
-                    target[offset] = span[offset] * frame.Noise.Volume;
+                    target[offset] = span[offset] * noiseScale;
                 }
             }
         }

@@ -35,7 +35,12 @@ internal readonly record struct ToneVoice(
     bool ConstantVolume = true,
     int EnvelopePeriod = 0,
     bool EnvelopeLoop = false,
-    bool Addressed = true);
+    bool Addressed = true,
+    double? Amplitude = null)
+{
+    /// <summary>Linear amplitude in 0..1, keeping full source precision when available.</summary>
+    public double LinearLevel => Amplitude ?? (Volume / 15.0);
+}
 
 /// <summary>
 /// The noise voice at one instant: whether it sounds, the rate its generator is clocked at, its
@@ -53,7 +58,12 @@ internal readonly record struct NoiseVoice(
     bool EnvelopeLoop = false,
     int RateIndex = 0,
     bool Addressed = true,
-    bool Started = true);
+    bool Started = true,
+    double? Amplitude = null)
+{
+    /// <summary>Linear amplitude in 0..1, keeping full source precision when available.</summary>
+    public double LinearLevel => Amplitude ?? (Volume / 15.0);
+}
 
 /// <summary>Identifies one DPCM sample: where it lives and how fast it plays.</summary>
 internal sealed record SampleRef(int Address, int Length, int RateIndex)

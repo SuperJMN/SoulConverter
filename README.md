@@ -162,12 +162,14 @@ al devolver el canal.
 Los logs de Game Boy conservan su temporización absoluta: cada cambio se escribe
 en la muestra en que ocurrió, no en una rejilla. Los volúmenes se escriben como
 volumen constante, así que una envolvente del origen llega como los cambios de
-volumen que produjo. El tono 3 se toca con el triángulo, que tiene su propia
-forma de onda y no tiene volumen: suena o calla, y el informe lo avisa. Los
-pulsos se escriben con el sweep en modo resta (`$4001 = $08`), porque en modo suma
-la unidad de sweep silencia todo pulso por debajo de 109 Hz; y un triángulo que
-vuelve de un silencio recarga `$400B`, porque sus contadores se agotaron mientras
-callaba.
+volumen que produjo. Desde Game Boy el canal wave va al triángulo; desde el
+SN76489 los tres tonos son idénticos, así que si solo suenan uno o dos van todos
+a los pulsos y, si suenan los tres, al triángulo va la voz más grave, fuerte y
+estable mientras los pulsos y el ruido se escalan para igualar el nivel fijo del
+triángulo sin apenas recortar su envolvente. Los pulsos se escriben con el sweep en
+modo resta (`$4001 = $08`), porque en modo suma la unidad de sweep silencia todo
+pulso por debajo de 109 Hz; y un triángulo que vuelve de un silencio recarga
+`$400B`, porque sus contadores se agotaron mientras callaba.
 
 ### Hacia el SN76489
 

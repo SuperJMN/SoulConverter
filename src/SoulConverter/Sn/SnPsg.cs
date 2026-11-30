@@ -22,9 +22,13 @@ internal sealed class SnPsg
 
     private SnPsg(double clockHz) => this.clockHz = clockHz;
 
+    /// <summary>The linear amplitude (0-1) of an attenuation: 2 dB per step, 15 is off.</summary>
+    public static double Amplitude(int attenuation) =>
+        attenuation >= 15 ? 0.0 : Math.Pow(10.0, -attenuation / 10.0);
+
     /// <summary>The linear volume (0-15) of an attenuation: 2 dB per step, 15 is off.</summary>
     public static int Volume(int attenuation) =>
-        attenuation >= 15 ? 0 : Math.Max(1, (int)Math.Round(15.0 * Math.Pow(10.0, -attenuation / 10.0)));
+        attenuation >= 15 ? 0 : Math.Max(1, (int)Math.Round(15.0 * Amplitude(attenuation)));
 
     public static MusicalTimeline Replay(VgmLog log, double tickHz)
     {
@@ -107,7 +111,9 @@ internal sealed class SnPsg
         var split = false;
         for (var channel = 0; channel < 3; channel++)
         {
-            var volume = Routed(channel) ? Volume(attenuations[channel]) : 0;
+            var routed = Routed(channel);
+            var volume = routed ? Volume(attenuations[channel]) : 0;
+            var amplitude = routed ? Amplitude(attenuations[channel]) : 0.0;
 
             // Periods 0 and 1 give no audible tone on the Sega PSG.
             var playing = volume > 0 && periods[channel] > 1;
@@ -117,12 +123,15 @@ internal sealed class SnPsg
                 Volume: volume,
                 Duty: 2,
                 Timbre: Timbre.Square,
-                Addressed: addressed[channel]);
+                Addressed: addressed[channel],
+                Amplitude: amplitude);
             split |= playing && OneSided(channel);
         }
 
         var rate = noiseControl & 3;
-        var noiseVolume = Routed(3) ? Volume(attenuations[3]) : 0;
+        var noiseRouted = Routed(3);
+        var noiseVolume = noiseRouted ? Volume(attenuations[3]) : 0;
+        var noiseAmplitude = noiseRouted ? Amplitude(attenuations[3]) : 0.0;
         var clockRate = rate == 3 ? (periods[2] > 0 ? ToneFrequency(2) : 0.0) : clockHz / (512 << rate);
         var noise = new NoiseVoice(
             Playing: noiseVolume > 0 && clockRate > 0,
@@ -131,7 +140,8 @@ internal sealed class SnPsg
             Short: (noiseControl & 0x04) == 0,
             Retriggered: noiseRestarted,
             RateIndex: rate,
-            Addressed: addressed[3]);
+            Addressed: addressed[3],
+            Amplitude: noiseAmplitude);
         split |= noise.Playing && OneSided(3);
         noiseRestarted = false;
 

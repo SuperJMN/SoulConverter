@@ -83,7 +83,7 @@ public static class VgmConverter
             var targetRender = writer.Render(VgmLogReader.Read(written.Vgm, "<converted>"), null, options.TickHz);
             sourceAudio = sourceRender.Samples;
             targetAudio = targetRender.Samples;
-            metrics = Metrics.Compare(sourceRender, targetRender, "source", "target");
+            metrics = Metrics.Compare(sourceRender, targetRender, "source", "target", written.ToneMapping);
             AddMetricWarnings(warnings, metrics);
         }
 

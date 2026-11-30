@@ -178,5 +178,138 @@ public sealed class NesTargetTests
         Assert.Contains(result.Warnings, warning => warning.Code == WarningCodes.Stereo);
     }
 
+    [Fact]
+    public void Psg_assigns_the_bass_tone_to_the_nes_triangle_and_keeps_a_quiet_third_tone_on_a_pulse()
+    {
+        // Tone 0: 440 Hz melody (att 3); tone 1: 165 Hz loud bass (att 2); tone 2: 880 Hz quiet harmony fading from att 6 to 10.
+        var p0 = Psg.Period(440.0);
+        var p1 = Psg.Period(165.0);
+        var p2 = Psg.Period(880.0);
+        var result = VgmConverter.Convert(
+            TestVgm.Sn(
+                [
+                    0x80 | (p0 & 0x0F), p0 >> 4, 0x93,
+                    0xA0 | (p1 & 0x0F), p1 >> 4, 0xB2,
+                    0xC0 | (p2 & 0x0F), p2 >> 4, 0xD6,
+                ],
+                [],
+                [0xDA],
+                []),
+            SoundChip.Nes2A03,
+            new ConversionOptions { Analyze = true });
+
+        var frames = ScoreDecoder.Decode(SoundChip.Nes2A03, result.Vgm);
+        Assert.InRange(frames[0][0].Hz, 435.0, 445.0);
+        Assert.InRange(frames[0][1].Hz, 870.0, 890.0);
+        Assert.InRange(frames[0][2].Hz, 160.0, 170.0);
+        Assert.True(frames[0][1].Volume > frames[2][1].Volume, $"tone 2 fade preserved on pulse 2: {frames[0][1].Volume} -> {frames[2][1].Volume}");
+        Assert.Equal("tone 1 -> NES triangle; its waveform and volume are approximated", result.Report["mapping"]!["wave"]!.GetValue<string>());
+        Assert.Equal("tone 2 -> NES pulse 2", result.Report["mapping"]!["pulse2"]!.GetValue<string>());
+        Assert.Equal(1.0, result.Report["metrics"]!["channels"]!["pulse2"]!["activity_agreement"]!.GetValue<double>());
+    }
+
+    [Fact]
+    public void Psg_with_headroom_scales_pulse_and_noise_volumes_to_match_the_fixed_triangle()
+    {
+        // All channels sit well below full scale (att >= 3), while tone 1 (bass) takes the fixed-level triangle.
+        var p0 = Psg.Period(440.0);
+        var p1 = Psg.Period(165.0);
+        var p2 = Psg.Period(880.0);
+        var result = ToNes(TestVgm.Sn(
+            [
+                0x80 | (p0 & 0x0F), p0 >> 4, 0x94,
+                0xA0 | (p1 & 0x0F), p1 >> 4, 0xB3,
+                0xC0 | (p2 & 0x0F), p2 >> 4, 0xD8,
+                0xE5, 0xF4,
+            ],
+            []));
+
+        var frame = ScoreDecoder.Decode(SoundChip.Nes2A03, result.Vgm)[0];
+        Assert.True(frame[0].Volume > 6, $"pulse 1 lifted from unscaled 6 to {frame[0].Volume}");
+        Assert.True(frame[1].Volume > 2, $"pulse 2 lifted from unscaled 2 to {frame[1].Volume}");
+        Assert.True(frame[3].Volume > 6, $"noise lifted from unscaled 6 to {frame[3].Volume}");
+        Assert.True(frame[0].Volume > frame[1].Volume, $"relative balance preserved: pulse 1 ({frame[0].Volume}) > pulse 2 ({frame[1].Volume})");
+    }
+
+    [Fact]
+    public void Psg_using_only_two_tones_keeps_both_on_pulses_and_leaves_the_triangle_unused()
+    {
+        var p0 = Psg.Period(440.0);
+        var p2 = Psg.Period(880.0);
+        var result = ToNes(TestVgm.Sn(
+            [
+                0x80 | (p0 & 0x0F), p0 >> 4, 0x94,
+                0xC0 | (p2 & 0x0F), p2 >> 4, 0xD8,
+            ],
+            []));
+
+        var frame = ScoreDecoder.Decode(SoundChip.Nes2A03, result.Vgm)[0];
+        Assert.InRange(frame[0].Hz, 435.0, 445.0);
+        Assert.InRange(frame[1].Hz, 870.0, 890.0);
+        Assert.False(frame[2].Playing, "the triangle stays silent when two pulses are enough");
+        Assert.Equal(6, frame[0].Volume);
+        Assert.Equal(2, frame[1].Volume);
+        Assert.DoesNotContain(result.Warnings, warning => warning.Code == WarningCodes.Timbre);
+    }
+
+    [Fact]
+    public void Psg_with_only_tone_2_or_tones_1_and_2_still_avoids_the_triangle()
+    {
+        var p1 = Psg.Period(330.0);
+        var p2 = Psg.Period(660.0);
+
+        var solo = ToNes(TestVgm.Sn([0xC0 | (p2 & 0x0F), p2 >> 4, 0xD4], []));
+        var soloFrame = ScoreDecoder.Decode(SoundChip.Nes2A03, solo.Vgm)[0];
+        Assert.InRange(soloFrame[0].Hz, 650.0, 670.0);
+        Assert.False(soloFrame[2].Playing);
+        Assert.DoesNotContain(solo.Warnings, warning => warning.Code == WarningCodes.Timbre);
+
+        var pair = ToNes(TestVgm.Sn([0xA0 | (p1 & 0x0F), p1 >> 4, 0xB4, 0xC0 | (p2 & 0x0F), p2 >> 4, 0xD6], []));
+        var pairFrame = ScoreDecoder.Decode(SoundChip.Nes2A03, pair.Vgm)[0];
+        Assert.InRange(pairFrame[0].Hz, 325.0, 335.0);
+        Assert.InRange(pairFrame[1].Hz, 650.0, 670.0);
+        Assert.False(pairFrame[2].Playing);
+        Assert.DoesNotContain(pair.Warnings, warning => warning.Code == WarningCodes.Timbre);
+    }
+
+    [Fact]
+    public void Psg_with_three_identical_tones_keeps_the_positional_assignment()
+    {
+        var period = Psg.Period(440.0);
+        var result = ToNes(TestVgm.Sn(
+            [
+                0x80 | (period & 0x0F), period >> 4, 0x90,
+                0xA0 | (period & 0x0F), period >> 4, 0xB0,
+                0xC0 | (period & 0x0F), period >> 4, 0xD0,
+            ],
+            []));
+
+        Assert.Equal("tone 0 -> NES pulse 1", result.Report["mapping"]!["pulse1"]!.GetValue<string>());
+        Assert.Equal("tone 1 -> NES pulse 2", result.Report["mapping"]!["pulse2"]!.GetValue<string>());
+        Assert.Equal("tone 2 -> NES triangle; its waveform and volume are approximated", result.Report["mapping"]!["wave"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void Psg_gain_does_not_boost_when_a_pulse_voice_is_already_at_full_scale()
+    {
+        // Tone 0 at full scale (440 Hz, att 0), tone 2 quiet (880 Hz, att 8), tone 1 bass (130 Hz, att 2 -> triangle).
+        // Even though tone 1 sits below full scale, the 95th-percentile cap stops tone 0 from clipping,
+        // so pulse volumes stay unboosted.
+        var p0 = Psg.Period(440.0);
+        var p1 = Psg.Period(130.0);
+        var p2 = Psg.Period(880.0);
+        var result = ToNes(TestVgm.Sn(
+            [
+                0x80 | (p0 & 0x0F), p0 >> 4, 0x90,
+                0xA0 | (p1 & 0x0F), p1 >> 4, 0xB2,
+                0xC0 | (p2 & 0x0F), p2 >> 4, 0xD8,
+            ],
+            []));
+
+        var frame = ScoreDecoder.Decode(SoundChip.Nes2A03, result.Vgm)[0];
+        Assert.Equal(15, frame[0].Volume);
+        Assert.Equal(2, frame[1].Volume);
+    }
+
     private static ConversionResult ToNes(byte[] source) => VgmConverter.Convert(source, SoundChip.Nes2A03);
 }

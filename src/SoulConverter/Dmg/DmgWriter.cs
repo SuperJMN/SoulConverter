@@ -52,7 +52,7 @@ internal static class DmgWriter
 
         result.Output["ticks"] = ticks.Count;
         result.Output["loop_tick"] = timeline.LoopFrame;
-        result.Sections["dpcm"] = DpcmSection(timeline.Log, plan);
+        result.Sections["dpcm"] = plan.ToReportSection(timeline.Log);
         result.Sections["dropped"] = new JsonObject { ["pcm_stream_commands"] = timeline.Log.Dropped.PcmStreamCommands };
         var channels = new JsonObject();
         for (var channel = 0; channel < ChannelNames.Length; channel++)
@@ -310,96 +310,6 @@ internal static class DmgWriter
             {
                 registers.Set(GameBoy.WaveRamBase + offset, packed[offset]);
             }
-        }
-    }
-
-    // What the sample channel contained and what became of it.
-    private static JsonObject DpcmSection(VgmLog log, AllocationPlan plan)
-    {
-        var stats = plan.Stats;
-        var samples = new List<(int Hits, JsonObject Entry)>();
-        foreach (var (sample, analysis) in plan.Analyses)
-        {
-            var features = analysis.Features;
-            var voices = plan.Voices.Where(voice => voice.Analysis.Ref == sample).ToList();
-            var hosts = new JsonArray();
-            foreach (var host in voices.Select(voice => voice.Host.Name()).Distinct().Order(StringComparer.Ordinal))
-            {
-                hosts.Add(host);
-            }
-
-            var why = new JsonArray();
-            foreach (var reason in analysis.Reasons)
-            {
-                why.Add(reason);
-            }
-
-            var hits = plan.HitCounts.GetValueOrDefault(sample);
-            samples.Add((hits, new JsonObject
-            {
-                ["address"] = $"0x{sample.Address:X4}",
-                ["length"] = sample.Length,
-                ["rate_index"] = sample.RateIndex,
-                ["duration_ms"] = Math.Round(sample.DurationSeconds * 1000, 1),
-                ["rate_hz"] = Math.Round(sample.RateHz, 1),
-                ["hits"] = hits,
-                ["role"] = analysis.Role.ToName(),
-                ["confidence"] = analysis.Confidence,
-                ["overridden"] = analysis.Overridden,
-                ["why"] = why,
-                ["pitch_hz"] = Math.Round(features.PitchHz, 1),
-                ["centroid_hz"] = Math.Round(features.CentroidHz, 1),
-                ["bands"] = new JsonObject
-                {
-                    ["low"] = Math.Round(features.Low, 3),
-                    ["mid"] = Math.Round(features.Mid, 3),
-                    ["high"] = Math.Round(features.High, 3),
-                },
-                ["placed"] = voices.Count(voice => voice.LayerOf is null),
-                ["hosts"] = hosts,
-                ["recipe"] = voices.FirstOrDefault()?.Recipe.Description,
-            }));
-        }
-
-        var sampleArray = new JsonArray();
-        foreach (var (_, entry) in samples.OrderByDescending(item => item.Hits))
-        {
-            sampleArray.Add(entry);
-        }
-
-        return new JsonObject
-        {
-            ["preset"] = plan.Preset.Name,
-            ["strategy"] = plan.Preset.Description,
-            ["rom_bytes"] = log.DpcmRom.Count,
-            ["rom_blocks"] = log.DpcmRom.BlockCount,
-            ["register_writes"] = log.Dropped.DpcmRegisterWrites,
-            ["direct_dac_writes"] = log.Writes.Count(write => log.Chip == SoundChip.Nes2A03 && write.Register == 0x11),
-            ["hits"] = stats.Hits,
-            ["placed"] = stats.Placed,
-            ["layers"] = stats.Layers,
-            ["realised_fraction"] = Math.Round(stats.RealisedFraction, 3),
-            ["dropped"] = new JsonObject
-            {
-                ["artifact"] = stats.DroppedArtifact,
-                ["too_costly"] = stats.DroppedTooCostly,
-                ["no_host"] = stats.DroppedNoHost,
-            },
-            ["per_role"] = Counts(stats.PerRole),
-            ["per_host"] = Counts(stats.PerHost),
-            ["preempted_frames"] = Counts(stats.PreemptedFrames),
-            ["samples"] = sampleArray,
-        };
-
-        static JsonObject Counts(OrderedDictionary<string, int> counts)
-        {
-            var node = new JsonObject();
-            foreach (var (name, count) in counts)
-            {
-                node[name] = count;
-            }
-
-            return node;
         }
     }
 

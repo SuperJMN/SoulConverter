@@ -18,8 +18,11 @@ internal enum Host
     Ch4,
 }
 
+/// <summary>One tick of a frame-driven synthesis recipe (used by chips without hardware envelopes/sweeps, such as SN76489).</summary>
+internal readonly record struct VoiceStep(int? Period, int? NoiseControl, int Volume, bool Transposed = false);
+
 /// <summary>
-/// A self-contained percussive or tonal event on one DMG channel. <see cref="Frames"/> is how long
+/// A self-contained percussive or tonal event on one host channel. <see cref="Frames"/> is how long
 /// the host channel is unavailable, which is what the allocator prices. <see cref="PitchHz"/> is
 /// the note the recipe sounds, or 0 when it has none: noise has no pitch, which is exactly what
 /// makes it safe to drop anywhere.
@@ -31,7 +34,8 @@ internal sealed record Recipe(
     IReadOnlyList<(int Register, int Value)> Writes,
     double Amplitude,
     string Description,
-    double PitchHz = 0.0);
+    double PitchHz = 0.0,
+    IReadOnlyList<VoiceStep>? Steps = null);
 
 /// <summary>
 /// Turns a classified sample into Game Boy register writes. Every recipe leans on the DMG's own

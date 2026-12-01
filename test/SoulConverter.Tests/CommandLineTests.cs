@@ -194,6 +194,19 @@ public sealed class CommandLineTests : IDisposable
     }
 
     [Fact]
+    public void Variants_works_for_sn76489_target_and_keeps_the_sms_suffix()
+    {
+        var source = Source("drums.vgm", DemoSongs.DrumKit());
+
+        Assert.Equal(0, Run("convert", source, "--to", "sms", "-o", At("out", "drums.sms.vgm"), "--variants"));
+
+        Assert.Equal(
+            ["drums.balanced.sms.vgm", "drums.full.sms.vgm", "drums.off.sms.vgm", "drums.safe.sms.vgm"],
+            Directory.EnumerateFiles(At("out")).Select(Path.GetFileName).Order(StringComparer.Ordinal));
+        Assert.Contains("listen before choosing", output.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void A_role_forced_by_hand_reaches_the_report()
     {
         var source = Source("drums.vgm", DemoSongs.DrumKit());

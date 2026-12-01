@@ -141,6 +141,37 @@ internal sealed class VgmWriter(SoundChip chip)
         data.AddRange(pcm);
     }
 
+    /// <summary>Emits a VGM <c>0x67</c> type <c>0xC2</c> NES APU RAM write block placed within <c>$C000-$FFFF</c>.</summary>
+    public void WriteNesDmcBlock(int address, ReadOnlySpan<byte> payload)
+    {
+        if (chip != SoundChip.Nes2A03)
+        {
+            throw new InvalidOperationException("NES DMC data blocks require a NES 2A03 target.");
+        }
+
+        if (address is < 0xC000 or > 0xFFFF || (address & 0x3F) != 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(address), address, "NES DMC address must be 64-byte aligned within 0xC000-0xFFFF.");
+        }
+
+        if (payload.Length == 0 || address + payload.Length > 0x10000)
+        {
+            throw new ArgumentOutOfRangeException(nameof(payload), payload.Length, "NES DMC block must be non-empty and fit within 0xC000-0xFFFF.");
+        }
+
+        data.Add(0x67);
+        data.Add(0x66);
+        data.Add(0xC2);
+        var size = payload.Length + 2;
+        data.Add((byte)(size & 0xFF));
+        data.Add((byte)((size >> 8) & 0xFF));
+        data.Add((byte)((size >> 16) & 0xFF));
+        data.Add((byte)((size >> 24) & 0xFF));
+        data.Add((byte)(address & 0xFF));
+        data.Add((byte)((address >> 8) & 0xFF));
+        data.AddRange(payload);
+    }
+
     public void SeekPcmBank(int offset)
     {
         if (chip != SoundChip.MegaDriveYm2612)

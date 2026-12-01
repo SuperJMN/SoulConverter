@@ -28,7 +28,7 @@ public sealed record ConversionOptions
     /// </summary>
     public bool TransposeOutOfRange { get; init; } = true;
 
-    /// <summary>What a Game Boy target does with the NES sample channel.</summary>
+    /// <summary>What a Game Boy DMG or SN76489 target does with source DPCM or YM2612 DAC samples.</summary>
     public DpcmStrategy Dpcm { get; init; } = DpcmStrategy.Off;
 
     /// <summary>Roles forced by hand for DPCM samples, by sample address (e.g. <c>0xEA80</c>).</summary>

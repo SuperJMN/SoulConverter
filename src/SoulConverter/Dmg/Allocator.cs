@@ -1,7 +1,14 @@
+using System.Text.Json.Nodes;
 using SoulConverter.Model;
 using SoulConverter.Vgm;
 
 namespace SoulConverter.Dmg;
+
+/// <summary>Chip-specific hooks that let <see cref="Allocator"/> plan percussion for any 3-tone + noise chip.</summary>
+internal sealed record AllocatorTarget(
+    Func<SampleAnalysis, double, double, bool, bool, List<Recipe>> Candidates,
+    Func<Host, double> ChannelWeight,
+    Func<Host, string> HostName);
 
 /// <summary>A named trade-off; <see cref="Boldness"/> scales the benefit before it is compared with the cost.</summary>
 internal sealed record Preset(
@@ -56,13 +63,15 @@ internal sealed class AllocationStats
     }
 }
 
-/// <summary>Everything the DMG writer needs to weave the fifth voice in.</summary>
-internal sealed class AllocationPlan(Preset preset)
+/// <summary>Everything a chip writer needs to weave re-synthesised DPCM/DAC voices in.</summary>
+internal sealed class AllocationPlan(Preset preset, Func<Host, string>? hostName = null)
 {
     private static readonly Host[] Hosts = [Host.Ch1, Host.Ch2, Host.Ch3, Host.Ch4];
     private readonly Dictionary<Host, HashSet<int>> busy = [];
+    private readonly Dictionary<(Host, int), ScheduledVoice> active = [];
     private readonly Dictionary<int, List<ScheduledVoice>> starts = [];
     private readonly Dictionary<int, List<Host>> releases = [];
+    private readonly Func<Host, string> hostName = hostName ?? (host => host.Name());
 
     public Preset Preset { get; } = preset;
 
@@ -74,8 +83,13 @@ internal sealed class AllocationPlan(Preset preset)
 
     public AllocationStats Stats { get; } = new();
 
-    /// <summary>True when the NES part may not use <paramref name="host"/> on this tick.</summary>
+    public string FormatHost(Host host) => hostName(host);
+
+    /// <summary>True when the original arrangement may not use <paramref name="host"/> on this tick.</summary>
     public bool IsBorrowed(Host host, int tick) => busy.TryGetValue(host, out var ticks) && ticks.Contains(tick);
+
+    /// <summary>The scheduled voice occupying <paramref name="host"/> on <paramref name="tick"/>, or null.</summary>
+    public ScheduledVoice? ActiveVoice(Host host, int tick) => active.GetValueOrDefault((host, tick));
 
     public IReadOnlyList<ScheduledVoice> StartingAt(int tick) => starts.TryGetValue(tick, out var voices) ? voices : [];
 
@@ -86,6 +100,7 @@ internal sealed class AllocationPlan(Preset preset)
     public void Index()
     {
         busy.Clear();
+        active.Clear();
         starts.Clear();
         releases.Clear();
         foreach (var host in Hosts)
@@ -98,6 +113,7 @@ internal sealed class AllocationPlan(Preset preset)
             for (var tick = voice.Tick; tick < voice.End; tick++)
             {
                 busy[voice.Host].Add(tick);
+                active[(voice.Host, tick)] = voice;
             }
 
             if (!starts.TryGetValue(voice.Tick, out var list))
@@ -124,26 +140,115 @@ internal sealed class AllocationPlan(Preset preset)
             }
         }
     }
+
+    /// <summary>Builds the <c>dpcm</c> report section describing what the sample channel held and what became of it.</summary>
+    public JsonObject ToReportSection(VgmLog log)
+    {
+        var samples = new List<(int Hits, JsonObject Entry)>();
+        foreach (var (sample, analysis) in Analyses)
+        {
+            var features = analysis.Features;
+            var voices = Voices.Where(voice => voice.Analysis.Ref == sample).ToList();
+            var hosts = new JsonArray();
+            foreach (var host in voices.Select(voice => FormatHost(voice.Host)).Distinct().Order(StringComparer.Ordinal))
+            {
+                hosts.Add(host);
+            }
+
+            var why = new JsonArray();
+            foreach (var reason in analysis.Reasons)
+            {
+                why.Add(reason);
+            }
+
+            var hits = HitCounts.GetValueOrDefault(sample);
+            samples.Add((hits, new JsonObject
+            {
+                ["address"] = $"0x{sample.Address:X4}",
+                ["length"] = sample.Length,
+                ["rate_index"] = sample.RateIndex,
+                ["duration_ms"] = Math.Round(sample.DurationSeconds * 1000, 1),
+                ["rate_hz"] = Math.Round(sample.RateHz, 1),
+                ["hits"] = hits,
+                ["role"] = analysis.Role.ToName(),
+                ["confidence"] = analysis.Confidence,
+                ["overridden"] = analysis.Overridden,
+                ["why"] = why,
+                ["pitch_hz"] = Math.Round(features.PitchHz, 1),
+                ["centroid_hz"] = Math.Round(features.CentroidHz, 1),
+                ["bands"] = new JsonObject
+                {
+                    ["low"] = Math.Round(features.Low, 3),
+                    ["mid"] = Math.Round(features.Mid, 3),
+                    ["high"] = Math.Round(features.High, 3),
+                },
+                ["placed"] = voices.Count(voice => voice.LayerOf is null),
+                ["hosts"] = hosts,
+                ["recipe"] = voices.FirstOrDefault()?.Recipe.Description,
+            }));
+        }
+
+        var sampleArray = new JsonArray();
+        foreach (var (_, entry) in samples.OrderByDescending(item => item.Hits))
+        {
+            sampleArray.Add(entry);
+        }
+
+        return new JsonObject
+        {
+            ["preset"] = Preset.Name,
+            ["strategy"] = Preset.Description,
+            ["rom_bytes"] = log.DpcmRom.Count,
+            ["rom_blocks"] = log.DpcmRom.BlockCount,
+            ["register_writes"] = log.Dropped.DpcmRegisterWrites,
+            ["direct_dac_writes"] = log.Writes.Count(write => log.Chip == SoundChip.Nes2A03 && write.Register == 0x11),
+            ["hits"] = Stats.Hits,
+            ["placed"] = Stats.Placed,
+            ["layers"] = Stats.Layers,
+            ["realised_fraction"] = Math.Round(Stats.RealisedFraction, 3),
+            ["dropped"] = new JsonObject
+            {
+                ["artifact"] = Stats.DroppedArtifact,
+                ["too_costly"] = Stats.DroppedTooCostly,
+                ["no_host"] = Stats.DroppedNoHost,
+            },
+            ["per_role"] = Counts(Stats.PerRole),
+            ["per_host"] = Counts(Stats.PerHost),
+            ["preempted_frames"] = Counts(Stats.PreemptedFrames),
+            ["samples"] = sampleArray,
+        };
+
+        static JsonObject Counts(OrderedDictionary<string, int> counts)
+        {
+            var node = new JsonObject();
+            foreach (var (name, count) in counts)
+            {
+                node[name] = count;
+            }
+
+            return node;
+        }
+    }
 }
 
 /// <summary>
-/// Decides which Game Boy channel each DPCM voice borrows, and gives it back. The Game Boy has
-/// four generators and the NES was already using all four, so a fifth voice can only exist by
-/// taking someone's turn. This prices that theft, and the price is perceptual: silencing a noise
-/// channel already playing a 16 ms hat under a drum hit costs almost nothing, because the hit
-/// masks it; silencing a sustained bass note costs a great deal.
+/// Decides which host channel each DPCM/DAC voice borrows, and gives it back. A 3-tone + noise
+/// target has four generators and the source may already be using all four, so a fifth voice can
+/// only exist by taking someone's turn. This prices that theft, and the price is perceptual:
+/// silencing a noise channel already playing a 16 ms hat under a drum hit costs almost nothing,
+/// because the hit masks it; silencing a sustained bass note costs a great deal.
 ///
 /// Two invariants hold throughout. Every borrowed channel is handed back: it is never left muted
-/// or playing the drum's settings. And the DMC was monophonic, so a voice is truncated when the
+/// or playing the drum's settings. And the DMC/DAC was monophonic, so a voice is truncated when the
 /// next sample starts.
 /// </summary>
 internal static class Allocator
 {
-    // What it costs, per frame of full-volume playing, to silence each channel. The wave channel is
-    // dear because it usually carries the bass line and because restoring CH3 means reloading wave
-    // RAM, which clicks. Noise is not cheap by default: what makes it affordable is that it nearly
-    // always plays decoration, which is priced separately below.
-    private static double ChannelWeight(Host host) => host == Host.Ch3 ? 1.4 : 1.0;
+    /// <summary>Default target hooks for the Game Boy DMG.</summary>
+    public static readonly AllocatorTarget DmgTarget = new(
+        Percussion.Candidates,
+        host => host == Host.Ch3 ? 1.4 : 1.0,
+        host => host.Name());
 
     // Cutting a note that starts inside the borrowed span loses the whole note, not just its tail.
     private const double AttackPenalty = 1.6;
@@ -177,9 +282,15 @@ internal static class Allocator
     /// they occur: the DMC was monophonic and each hit is independent, so a greedy pass over time
     /// gives the same answer as a search would, and stays explainable.
     /// </summary>
-    public static AllocationPlan Plan(MusicalTimeline timeline, DpcmRom rom, Preset preset, IReadOnlyDictionary<int, DpcmRole>? overrides)
+    public static AllocationPlan Plan(
+        MusicalTimeline timeline,
+        DpcmRom rom,
+        Preset preset,
+        IReadOnlyDictionary<int, DpcmRole>? overrides,
+        AllocatorTarget? target = null)
     {
-        var result = new AllocationPlan(preset);
+        var effectiveTarget = target ?? DmgTarget;
+        var result = new AllocationPlan(preset, effectiveTarget.HostName);
         var hits = new List<(int Tick, SampleRef Sample)>();
         for (var index = 0; index < timeline.Frames.Count; index++)
         {
@@ -205,7 +316,7 @@ internal static class Allocator
             return result;
         }
 
-        var occupancy = Occupancy.Measure(timeline);
+        var occupancy = Occupancy.Measure(timeline, effectiveTarget.ChannelWeight);
         var totalTicks = timeline.Frames.Count;
         for (var position = 0; position < hits.Count; position++)
         {
@@ -235,7 +346,7 @@ internal static class Allocator
                 room = Math.Max(1, Math.Min(room, (int)Math.Round(sampleFrames)));
             }
 
-            var options = Percussion.Candidates(analysis, timeline.TickHz, room / timeline.TickHz, preset.AllowTonalHosts, preset.AllowLayers);
+            var options = effectiveTarget.Candidates(analysis, timeline.TickHz, room / timeline.TickHz, preset.AllowTonalHosts, preset.AllowLayers);
             if (options.Count == 0)
             {
                 result.Stats.DroppedNoHost++;
@@ -263,7 +374,7 @@ internal static class Allocator
         result.Index();
         foreach (var voice in result.Voices)
         {
-            var name = voice.Host.Name();
+            var name = effectiveTarget.HostName(voice.Host);
             result.Stats.PerHost[name] = result.Stats.PerHost.GetValueOrDefault(name) + 1;
             var stolen = (int)Math.Round(occupancy.Cost(voice.Host, voice.Tick, voice.Frames));
             if (stolen != 0)
@@ -360,16 +471,18 @@ internal static class Allocator
         private readonly bool[][] attack;
         private readonly bool[] decorative;
         private readonly List<(Host Host, double Hz)>[] pitches;
+        private readonly Func<Host, double> channelWeight;
 
-        private Occupancy(double[][] volume, bool[][] attack, List<(Host Host, double Hz)>[] pitches)
+        private Occupancy(double[][] volume, bool[][] attack, List<(Host Host, double Hz)>[] pitches, Func<Host, double> channelWeight)
         {
             this.volume = volume;
             this.attack = attack;
             this.pitches = pitches;
+            this.channelWeight = channelWeight;
             decorative = DecorativeNoise(volume[(int)Host.Ch4], BurstLengths(volume[(int)Host.Ch4]));
         }
 
-        public static Occupancy Measure(MusicalTimeline timeline)
+        public static Occupancy Measure(MusicalTimeline timeline, Func<Host, double> channelWeight)
         {
             var count = timeline.Frames.Count;
             var volume = Enumerable.Range(0, 4).Select(_ => new double[count]).ToArray();
@@ -395,12 +508,12 @@ internal static class Allocator
                 pitches[tick] = sounding;
             }
 
-            return new Occupancy(volume, attack, pitches);
+            return new Occupancy(volume, attack, pitches, channelWeight);
         }
 
         public double Cost(Host host, int start, int frames)
         {
-            var weight = ChannelWeight(host);
+            var weight = channelWeight(host);
             var levels = volume[(int)host];
             var attacks = attack[(int)host];
             var total = 0.0;

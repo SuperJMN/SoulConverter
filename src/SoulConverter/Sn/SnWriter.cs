@@ -23,7 +23,8 @@ internal static class SnWriter
 
     public static ChipWriteResult Write(MusicalTimeline source, ConversionOptions options)
     {
-        var timeline = source.ToGrid();
+        var reduction = PolyphonyReducer.Reduce(source, maxTones: 3);
+        var timeline = reduction.Timeline.ToGrid();
         var frames = timeline.Frames;
         var tones = frames.Select(frame => new[] { Tone(frame.Tone1), Tone(frame.Tone2), Tone(frame.Tone3) }).ToList();
 
@@ -87,6 +88,15 @@ internal static class SnWriter
         };
         result.Output["ticks"] = frames.Count;
         result.Output["loop_tick"] = timeline.LoopFrame;
+        if (reduction.Stats is { } polyStats)
+        {
+            result.Sections["polyphony"] = polyStats.ToJson();
+            if (polyStats.ToWarning(SoundChip.Sn76489) is { } polyWarning)
+            {
+                result.Warnings.Add(polyWarning);
+            }
+        }
+
         AddLosses(result, timeline, transposed);
         return result;
     }
@@ -172,7 +182,12 @@ internal static class SnWriter
         {
             result.Warnings.Add(new ConversionWarning(
                 WarningCodes.Timbre,
-                nes ? "the triangle wave plays as a square wave on the SN76489" : "the wave channel plays as a square tone on the SN76489"));
+                timeline.Source switch
+                {
+                    SoundChip.Nes2A03 => "the triangle wave plays as a square wave on the SN76489",
+                    SoundChip.MegaDriveYm2612 => "FM voices play as square waves on the SN76489",
+                    _ => "the wave channel plays as a square tone on the SN76489",
+                }));
         }
 
         if (frames.Any(frame => NoiseAudible(frame.Noise)))
@@ -182,13 +197,14 @@ internal static class SnWriter
             {
                 result.Warnings.Add(new ConversionWarning(
                     WarningCodes.PeriodicNoise,
-                    $"{(nes ? "short-mode" : "7-bit")} noise plays as periodic noise on the SN76489"));
+                    $"{(nes ? "short-mode" : timeline.Source == SoundChip.MegaDriveYm2612 ? "PSG periodic" : "7-bit")} noise plays as periodic noise on the SN76489"));
             }
         }
 
         if (frames.Any(frame => frame.Dmc is { Started: true, Sample.Length: > 1 } || frame.Dmc.DirectLevel != 0))
         {
-            result.Warnings.Add(new ConversionWarning(WarningCodes.DpcmDropped, "DPCM samples are dropped: the SN76489 has no sample channel"));
+            var label = timeline.Source == SoundChip.MegaDriveYm2612 ? "YM2612 DAC" : "DPCM";
+            result.Warnings.Add(new ConversionWarning(WarningCodes.DpcmDropped, $"{label} samples are dropped: the SN76489 has no sample channel"));
         }
 
         if (frames.Any(frame => frame.StereoSplit))

@@ -105,6 +105,18 @@ public static class ReportText
             lines.Add($"noise period mapping : {string.Join(", ", noiseMapping.Select(entry => Line($"{entry.Key}:{Number(entry.Value):+0;-0}c")))}");
         }
 
+        if (report["polyphony"] is JsonObject poly && Int(poly["source_active_channels"]) > 0)
+        {
+            lines.Add(string.Empty);
+            lines.Add($"polyphony: {Int(poly["source_active_channels"])} source channels -> {Int(poly["target_voice_budget"])} tones (peak {Int(poly["max_simultaneous_voices"])}, chorus merged {Int(poly["chorus_channels_merged"])}, overflow ticks {Int(poly["overflow_frames"])})");
+        }
+
+        if (report["dac"] is JsonObject dac && Int(dac["hits"]) > 0)
+        {
+            lines.Add(string.Empty);
+            lines.Add($"YM2612 DAC: {Int(dac["samples"])} sample(s), {Int(dac["bank_bytes"])} PCM bank bytes, {Int(dac["hits"])} hit(s) transcoded");
+        }
+
         var warnings = report["warnings"]!.AsArray();
         if (warnings.Count != 0)
         {

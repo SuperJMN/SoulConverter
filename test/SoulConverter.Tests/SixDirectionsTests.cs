@@ -16,13 +16,19 @@ public sealed class SixDirectionsTests
     {
         { SoundChip.Nes2A03, SoundChip.GameBoyDmg },
         { SoundChip.Nes2A03, SoundChip.Sn76489 },
+        { SoundChip.Nes2A03, SoundChip.MegaDriveYm2612 },
         { SoundChip.GameBoyDmg, SoundChip.Nes2A03 },
         { SoundChip.GameBoyDmg, SoundChip.Sn76489 },
+        { SoundChip.GameBoyDmg, SoundChip.MegaDriveYm2612 },
         { SoundChip.Sn76489, SoundChip.Nes2A03 },
         { SoundChip.Sn76489, SoundChip.GameBoyDmg },
+        { SoundChip.Sn76489, SoundChip.MegaDriveYm2612 },
+        { SoundChip.MegaDriveYm2612, SoundChip.Nes2A03 },
+        { SoundChip.MegaDriveYm2612, SoundChip.GameBoyDmg },
+        { SoundChip.MegaDriveYm2612, SoundChip.Sn76489 },
     };
 
-    public static TheoryData<SoundChip> Chips() => [SoundChip.Nes2A03, SoundChip.GameBoyDmg, SoundChip.Sn76489];
+    public static TheoryData<SoundChip> Chips() => [SoundChip.Nes2A03, SoundChip.GameBoyDmg, SoundChip.Sn76489, SoundChip.MegaDriveYm2612];
 
     [Theory]
     [MemberData(nameof(Chips))]
@@ -129,7 +135,9 @@ public sealed class SixDirectionsTests
             yield break;
         }
 
-        var volumeOff = target == SoundChip.Sn76489 || source == SoundChip.Sn76489
+        var psgVolumeScale = target == SoundChip.Sn76489 || source == SoundChip.Sn76489
+            || (voice == 3 && (target == SoundChip.MegaDriveYm2612 || source == SoundChip.MegaDriveYm2612));
+        var volumeOff = psgVolumeScale
             ? Math.Abs(20 * Math.Log10(state.Volume / note.Volume)) > 2.0
             : Math.Abs(state.Volume - note.Volume) > 1.0;
         if (volumeOff)

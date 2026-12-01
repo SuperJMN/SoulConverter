@@ -5,6 +5,9 @@ namespace SoulConverter.Tests.Support;
 /// <summary>One register write of a log, at a VGM sample position.</summary>
 public readonly record struct Write(int Sample, int Register, int Value);
 
+/// <summary>One chip/DAC command write of a log, including its VGM opcode.</summary>
+public readonly record struct CommandWrite(int Sample, int Command, int Register, int Value);
+
 /// <summary>
 /// Builds and reads VGM logs for the tests, on its own: nothing here goes through the library, so
 /// a test compares what the library wrote with an independent reading of it.
@@ -14,6 +17,7 @@ public static class TestVgm
     public const int FrameSamples = 735;
     public const double NesClock = 1789773;
     public const double PsgClock = 3579545;
+    public const double Ym2612Clock = 7670454;
 
     /// <summary>A 2A03 log: one 60 Hz frame per entry, registers as $40xx addresses.</summary>
     public static byte[] Nes(params (int Address, int Value)[][] frames) =>
@@ -34,6 +38,59 @@ public static class TestVgm
     public static byte[] NesLooping(int? loopFrame, params (int Address, int Value)[][] frames) =>
         Build(0x84, 1789773, frames.Select(frame => frame.SelectMany(write => new byte[] { 0xB4, (byte)(write.Address - 0x4000), (byte)write.Value })), loopFrame);
 
+    /// <summary>A Mega Drive (YM2612 + SN76489) log from raw per-frame VGM command bytes.</summary>
+    public static byte[] Md(params byte[][] frames) => MdLooping(null, includePsgClock: true, pcmBank: null, frames);
+
+    /// <summary>A Mega Drive log with optional loop frame, optional SN76489 clock, and optional PCM data bank.</summary>
+    public static byte[] MdLooping(int? loopFrame, bool includePsgClock, byte[]? pcmBank, params byte[][] frames)
+    {
+        var commands = new List<byte>();
+        if (pcmBank is { Length: > 0 })
+        {
+            commands.Add(0x67);
+            commands.Add(0x66);
+            commands.Add(0x00);
+            commands.AddRange(BitConverter.GetBytes((uint)pcmBank.Length));
+            commands.AddRange(pcmBank);
+        }
+
+        var count = 0;
+        int? loopOffset = null;
+        foreach (var frame in frames)
+        {
+            if (loopFrame == count)
+            {
+                loopOffset = commands.Count;
+            }
+
+            commands.AddRange(frame);
+            commands.Add(0x62);
+            count++;
+        }
+
+        commands.Add(0x66);
+        var header = Header(count);
+        BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(0x2C), (uint)Ym2612Clock);
+        if (includePsgClock)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(0x0C), (uint)PsgClock);
+        }
+
+        if (loopOffset is { } offset && loopFrame is { } loop)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(0x1C), (uint)(header.Length + offset - 0x1C));
+            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(0x20), (uint)((count - loop) * FrameSamples));
+        }
+
+        return [.. header, .. commands];
+    }
+
+    /// <summary>Encodes a YM2612 port 0/1 register write command.</summary>
+    public static byte[] Ym(int port, int register, int value) => [port == 0 ? (byte)0x52 : (byte)0x53, (byte)register, (byte)value];
+
+    /// <summary>Encodes an SN76489 data write command.</summary>
+    public static byte[] PsgWrite(int value) => [0x50, (byte)value];
+
     /// <summary>A log whose header declares a clock at <paramref name="clockOffset"/> and whose body is <paramref name="commands"/>.</summary>
     public static byte[] Raw(int clockOffset, params byte[] commands)
     {
@@ -48,12 +105,64 @@ public static class TestVgm
         var writes = new List<Write>();
         Walk(vgm, (sample, command, register, value) =>
         {
-            if (command is 0xB3 or 0xB4 or 0x50)
+            if (command is 0xB3 or 0xB4 or 0x50 or 0x52 or 0x53)
             {
                 writes.Add(new Write(sample, register, value));
             }
         });
         return writes;
+    }
+
+    /// <summary>Every chip, seek, and DAC write of a log with its VGM command byte.</summary>
+    public static List<CommandWrite> AllWrites(byte[] vgm)
+    {
+        var writes = new List<CommandWrite>();
+        Walk(vgm, (sample, command, register, value) =>
+        {
+            if (command is 0xB3 or 0xB4 or 0x50 or 0x4F or 0x52 or 0x53 or 0xE0 or (>= 0x80 and <= 0x8F))
+            {
+                writes.Add(new CommandWrite(sample, command, register, value));
+            }
+        });
+        return writes;
+    }
+
+    /// <summary>Extracts the concatenated YM2612 PCM data bank (<c>0x67</c> type <c>0x00</c>).</summary>
+    public static byte[] PcmBank(byte[] vgm)
+    {
+        var offset = (int)BinaryPrimitives.ReadUInt32LittleEndian(vgm.AsSpan(0x34)) + 0x34;
+        var bank = new List<byte>();
+        while (offset < vgm.Length)
+        {
+            var command = vgm[offset];
+            if (command == 0x66)
+            {
+                break;
+            }
+
+            if (command == 0x67)
+            {
+                var blockType = vgm[offset + 2];
+                var size = (int)BinaryPrimitives.ReadUInt32LittleEndian(vgm.AsSpan(offset + 3));
+                if (blockType == 0x00)
+                {
+                    bank.AddRange(vgm.AsSpan(offset + 7, size));
+                }
+
+                offset += 7 + size;
+                continue;
+            }
+
+            offset += command switch
+            {
+                0xB3 or 0xB4 or 0x52 or 0x53 or 0x61 => 3,
+                0x50 or 0x4F => 2,
+                0xE0 => 5,
+                _ => 1,
+            };
+        }
+
+        return [.. bank];
     }
 
     /// <summary>The command bytes a log uses.</summary>
@@ -99,11 +208,15 @@ public static class TestVgm
                 case 0x66:
                     visit(sample, command, 0, 0);
                     return;
-                case 0xB3 or 0xB4:
+                case 0xB3 or 0xB4 or 0x52:
                     visit(sample, command, vgm[offset + 1], vgm[offset + 2]);
                     offset += 3;
                     break;
-                case 0x50:
+                case 0x53:
+                    visit(sample, command, 0x100 | vgm[offset + 1], vgm[offset + 2]);
+                    offset += 3;
+                    break;
+                case 0x50 or 0x4F:
                     visit(sample, command, 0, vgm[offset + 1]);
                     offset += 2;
                     break;
@@ -115,6 +228,30 @@ public static class TestVgm
                 case 0x62:
                     visit(sample, command, 0, 0);
                     sample += FrameSamples;
+                    offset++;
+                    break;
+                case 0x63:
+                    visit(sample, command, 0, 0);
+                    sample += 882;
+                    offset++;
+                    break;
+                case >= 0x70 and <= 0x7F:
+                    visit(sample, command, 0, 0);
+                    sample += (command & 0x0F) + 1;
+                    offset++;
+                    break;
+                case 0x67:
+                    var size = (int)BinaryPrimitives.ReadUInt32LittleEndian(vgm.AsSpan(offset + 3));
+                    visit(sample, command, vgm[offset + 2], size);
+                    offset += 7 + size;
+                    break;
+                case 0xE0:
+                    visit(sample, command, 0, (int)BinaryPrimitives.ReadUInt32LittleEndian(vgm.AsSpan(offset + 1)));
+                    offset += 5;
+                    break;
+                case >= 0x80 and <= 0x8F:
+                    visit(sample, command, 0x2A, command & 0x0F);
+                    sample += command & 0x0F;
                     offset++;
                     break;
                 default:

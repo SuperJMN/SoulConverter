@@ -1,3 +1,4 @@
+using SoulConverter.Dmg;
 using SoulConverter.Vgm;
 
 namespace SoulConverter.Model;
@@ -16,6 +17,9 @@ internal enum Timbre
 
     /// <summary>A plain 50% square (SN76489 tones).</summary>
     Square,
+
+    /// <summary>An FM-synthesised tone (YM2612).</summary>
+    Fm,
 }
 
 /// <summary>
@@ -36,10 +40,18 @@ internal readonly record struct ToneVoice(
     int EnvelopePeriod = 0,
     bool EnvelopeLoop = false,
     bool Addressed = true,
-    double? Amplitude = null)
+    double? Amplitude = null,
+    bool PanLeft = true,
+    bool PanRight = true,
+    double? Brightness = null,
+    bool InRelease = false,
+    int VoiceId = -1)
 {
     /// <summary>Linear amplitude in 0..1, keeping full source precision when available.</summary>
     public double LinearLevel => Amplitude ?? (Volume / 15.0);
+
+    /// <summary>True when routed to only one stereo channel.</summary>
+    public bool IsOneSided => PanLeft != PanRight;
 }
 
 /// <summary>
@@ -59,23 +71,25 @@ internal readonly record struct NoiseVoice(
     int RateIndex = 0,
     bool Addressed = true,
     bool Started = true,
-    double? Amplitude = null)
+    double? Amplitude = null,
+    bool PanLeft = true,
+    bool PanRight = true)
 {
     /// <summary>Linear amplitude in 0..1, keeping full source precision when available.</summary>
     public double LinearLevel => Amplitude ?? (Volume / 15.0);
 }
 
-/// <summary>Identifies one DPCM sample: where it lives and how fast it plays.</summary>
-internal sealed record SampleRef(int Address, int Length, int RateIndex)
+/// <summary>Identifies one DPCM or PCM sample: where it lives and how fast it plays.</summary>
+internal sealed record SampleRef(int Address, int Length, int RateIndex, double? CustomRateHz = null, double? CustomDurationSeconds = null)
 {
     // NTSC DMC output rates, in CPU cycles per output bit, indexed by the low nibble of $4010.
     public static readonly int[] RateTable = [428, 380, 340, 320, 286, 254, 226, 214, 190, 160, 142, 128, 106, 84, 72, 54];
 
     public const double NtscCpuHz = 1789773.0;
 
-    public double RateHz => NtscCpuHz / RateTable[RateIndex];
+    public double RateHz => CustomRateHz ?? (NtscCpuHz / RateTable[RateIndex]);
 
-    public double DurationSeconds => Length * 8 / RateHz;
+    public double DurationSeconds => CustomDurationSeconds ?? (Length * 8 / RateHz);
 }
 
 /// <summary>
@@ -108,6 +122,12 @@ internal sealed class MusicalFrame
 
     public ToneVoice Tone3 { get; init; }
 
+    /// <summary>
+    /// Full set of tonal voices for multi-voice chips (more than 3 tones, e.g. Mega Drive YM2612 +
+    /// companion PSG). Null for 3-tone 8-bit chips, where <see cref="Tone1"/>-<see cref="Tone3"/> hold the state.
+    /// </summary>
+    public IReadOnlyList<ToneVoice>? AllTones { get; init; }
+
     public NoiseVoice Noise { get; init; }
 
     public SampleVoice Dmc { get; init; }
@@ -118,14 +138,42 @@ internal sealed class MusicalFrame
     /// <summary>A sounding voice is routed to one stereo side only.</summary>
     public bool StereoSplit { get; init; }
 
-    public ToneVoice Tone(int index) => index switch
-    {
-        0 => Tone1,
-        1 => Tone2,
-        _ => Tone3,
-    };
+    public int ToneCount => AllTones?.Count ?? 3;
 
-    public bool AnyVoicePlaying => Tone1.Playing || Tone2.Playing || Tone3.Playing || Noise.Playing;
+    public ToneVoice Tone(int index) => AllTones is not null
+        ? AllTones[index]
+        : index switch
+        {
+            0 => Tone1,
+            1 => Tone2,
+            _ => Tone3,
+        };
+
+    public bool AnyVoicePlaying
+    {
+        get
+        {
+            if (Noise.Playing)
+            {
+                return true;
+            }
+
+            if (AllTones is not null)
+            {
+                for (var index = 0; index < AllTones.Count; index++)
+                {
+                    if (AllTones[index].Playing)
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+
+            return Tone1.Playing || Tone2.Playing || Tone3.Playing;
+        }
+    }
 }
 
 /// <summary>
@@ -146,6 +194,12 @@ internal sealed class MusicalTimeline
     public int? LoopFrame { get; init; }
 
     public required int TotalSamples { get; init; }
+
+    /// <summary>Pre-decoded PCM samples keyed by <see cref="SampleRef"/>, e.g. from YM2612 channel 6 DAC.</summary>
+    public IReadOnlyDictionary<SampleRef, DecodedSample>? PcmSamples { get; init; }
+
+    /// <summary>True when any frame carries more than the 3 tonal voices of 8-bit PSGs.</summary>
+    public bool HasMultiVoice => Frames.Any(frame => frame.AllTones is { Count: > 3 });
 
     public SoundChip Source => Log.Chip;
 
@@ -174,6 +228,7 @@ internal sealed class MusicalTimeline
         {
             var sample = (int)Math.Round(index * samplesPerTick);
             bool tone1 = false, tone2 = false, tone3 = false, noise = false, stereo = false;
+            bool[]? extraRetrig = null;
             while (cursor < Frames.Count && Frames[cursor].Sample <= sample)
             {
                 current = Frames[cursor++];
@@ -181,9 +236,31 @@ internal sealed class MusicalTimeline
                 tone2 |= current.Tone2.Retriggered;
                 tone3 |= current.Tone3.Retriggered;
                 noise |= current.Noise.Retriggered;
+                if (current.AllTones is { Count: > 0 } all)
+                {
+                    if (extraRetrig is null || extraRetrig.Length < all.Count)
+                    {
+                        Array.Resize(ref extraRetrig, all.Count);
+                    }
+
+                    for (var voice = 0; voice < all.Count; voice++)
+                    {
+                        extraRetrig[voice] |= all[voice].Retriggered;
+                    }
+                }
             }
 
             stereo = current?.StereoSplit ?? false;
+            ToneVoice[]? mergedAll = null;
+            if (current?.AllTones is { Count: > 0 } currentAll)
+            {
+                mergedAll = new ToneVoice[currentAll.Count];
+                for (var voice = 0; voice < currentAll.Count; voice++)
+                {
+                    mergedAll[voice] = currentAll[voice] with { Retriggered = extraRetrig is not null && voice < extraRetrig.Length && extraRetrig[voice] };
+                }
+            }
+
             ticks.Add(current is null
                 ? new MusicalFrame { Index = index, Sample = sample }
                 : new MusicalFrame
@@ -193,6 +270,7 @@ internal sealed class MusicalTimeline
                     Tone1 = current.Tone1 with { Retriggered = tone1 },
                     Tone2 = current.Tone2 with { Retriggered = tone2 },
                     Tone3 = current.Tone3 with { Retriggered = tone3 },
+                    AllTones = mergedAll,
                     Noise = current.Noise with { Retriggered = noise },
                     Dmc = current.Dmc,
                     StereoSplit = stereo,
@@ -207,6 +285,7 @@ internal sealed class MusicalTimeline
             OnGrid = true,
             LoopFrame = Log.LoopSample is { } loop ? Math.Min(tickCount - 1, (int)Math.Round(loop / samplesPerTick)) : null,
             TotalSamples = TotalSamples,
+            PcmSamples = PcmSamples,
         };
     }
 }

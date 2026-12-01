@@ -182,7 +182,9 @@ internal sealed class DmgApu
             Duty: 2,
             Timbre: Timbre.Wave,
             Retriggered: retriggered[2],
-            Addressed: addressed[2]);
+            Addressed: addressed[2],
+            PanLeft: PanLeft(2),
+            PanRight: PanRight(2));
         var noiseVolume = Scaled(noise.Envelope.Volume);
         var noiseVoice = new NoiseVoice(
             Playing: noise.Enabled && noise.Envelope.DacOn && Routed(3) && noiseVolume > 0,
@@ -192,13 +194,15 @@ internal sealed class DmgApu
             Retriggered: retriggered[3],
             RateIndex: (noise.Shift << 4) | noise.Divisor,
             Addressed: addressed[3],
-            Started: noise.Started);
+            Started: noise.Started,
+            PanLeft: PanLeft(3),
+            PanRight: PanRight(3));
 
         bool[] sounding = [tone1.Playing, tone2.Playing, tone3.Playing, noiseVoice.Playing];
         var split = false;
         for (var channel = 0; channel < 4; channel++)
         {
-            split |= sounding[channel] && ((panning >> channel) & 1) != ((panning >> (channel + 4)) & 1);
+            split |= sounding[channel] && PanLeft(channel) != PanRight(channel);
         }
 
         return new MusicalFrame
@@ -225,11 +229,18 @@ internal sealed class DmgApu
             Duty: square.Duty,
             Timbre: Timbre.Pulse,
             Retriggered: retriggered[channel],
-            Addressed: addressed[channel]);
+            Addressed: addressed[channel],
+            PanLeft: PanLeft(channel),
+            PanRight: PanRight(channel));
     }
 
+    // NR51: bits 4-7 route channels 0-3 to the left, bits 0-3 to the right.
+    private bool PanLeft(int channel) => ((panning >> (channel + 4)) & 1) != 0;
+
+    private bool PanRight(int channel) => ((panning >> channel) & 1) != 0;
+
     // A channel routed to neither output is silent; NR50's louder side scales the rest.
-    private bool Routed(int channel) => (panning & (0x11 << channel)) != 0;
+    private bool Routed(int channel) => PanLeft(channel) || PanRight(channel);
 
     private int Scaled(int volume)
     {

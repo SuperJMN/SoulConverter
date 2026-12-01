@@ -7,7 +7,7 @@ namespace SoulConverter.Tests;
 /// <summary>Which logs are read, which are refused and how, and what happens with a log of the target chip.</summary>
 public sealed class ReadingTests
 {
-    public static TheoryData<SoundChip> Chips() => [SoundChip.Nes2A03, SoundChip.GameBoyDmg, SoundChip.Sn76489];
+    public static TheoryData<SoundChip> Chips() => [SoundChip.Nes2A03, SoundChip.GameBoyDmg, SoundChip.Sn76489, SoundChip.MegaDriveYm2612];
 
     [Theory]
     [MemberData(nameof(Chips))]
@@ -94,10 +94,10 @@ public sealed class ReadingTests
     [Fact]
     public void Another_chip_is_refused_by_name()
     {
-        // Header offset 0x2C is the YM2612 clock.
-        var error = Assert.Throws<UnsupportedChipException>(() => VgmConverter.Convert(TestVgm.Raw(0x2C, 0x66), SoundChip.GameBoyDmg));
+        // Header offset 0x30 is the YM2151 clock.
+        var error = Assert.Throws<UnsupportedChipException>(() => VgmConverter.Convert(TestVgm.Raw(0x30, 0x66), SoundChip.GameBoyDmg));
 
-        Assert.Contains("YM2612", error.Message, StringComparison.Ordinal);
+        Assert.Contains("YM2151", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -106,7 +106,28 @@ public sealed class ReadingTests
         // Offset 0xF0 is past every chip clock field.
         var error = Assert.Throws<UnsupportedChipException>(() => VgmConverter.Convert(TestVgm.Raw(0xF0, 0x66), SoundChip.GameBoyDmg));
 
-        Assert.Contains("declares no NES APU (2A03), Game Boy DMG or SN76489 clock", error.Message, StringComparison.Ordinal);
+        Assert.Contains("declares no NES APU (2A03), Game Boy DMG, SN76489 or Mega Drive YM2612 clock", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_log_declaring_ym2612_alone_or_with_sn76489_is_detected_as_mega_drive()
+    {
+        var ymOnly = TestVgm.MdLooping(null, includePsgClock: false, pcmBank: null, []);
+        var dualChip = TestVgm.MdLooping(null, includePsgClock: true, pcmBank: null, []);
+
+        Assert.Equal(SoundChip.MegaDriveYm2612, VgmConverter.DetectChip(ymOnly));
+        Assert.Equal(SoundChip.MegaDriveYm2612, VgmConverter.DetectChip(dualChip));
+    }
+
+    [Fact]
+    public void An_unsupported_multi_chip_combination_with_ym2612_is_refused()
+    {
+        var both = TestVgm.Nes([(0x4015, 0x01)]);
+        BitConverter.TryWriteBytes(both.AsSpan(0x2C), 7670454u);
+
+        var error = Assert.Throws<UnsupportedChipException>(() => VgmConverter.Convert(both, SoundChip.Sn76489));
+
+        Assert.Contains("more than one sound chip", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]

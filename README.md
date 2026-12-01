@@ -1,30 +1,33 @@
 # SoulConverter
 
 Biblioteca .NET (y su línea de comandos) que convierte logs VGM de música y
-efectos de sonido entre tres chips, de cualquiera a cualquier otro:
+efectos de sonido entre cuatro chips, de cualquiera a cualquier otro:
 
 | Chip | Consola | En la línea de comandos |
 |---|---|---|
 | **2A03** | NES / Famicom | `nes` |
 | **DMG** | Game Boy | `gb` |
 | **SN76489** | Master System, Game Gear | `sms` |
+| **YM2612 + SN76489** | Sega Mega Drive / Genesis | `md` (`genesis`, `ym2612`) |
 
-Los tres chips no son equivalentes, así que una conversión no es una traducción
+Los cuatro chips no son equivalentes, así que una conversión no es una traducción
 de registros: el log de origen **se reproduce** (envolventes, contadores de
-longitud, barridos, contador lineal, secuenciador de frames), de ahí sale el
-estado *musical* (qué nota, con qué volumen, con qué timbre, en cada instante) y
-ese estado se vuelve a escribir como registros del chip de destino.
+longitud, barridos, contador lineal, secuenciador de frames, operadores FM y DAC),
+de ahí sale el estado *musical* (qué notas, con qué volumen, con qué timbre, en
+cada instante) y ese estado se vuelve a escribir como registros del chip de
+destino (reduciendo polifonía automáticamente si el destino tiene menos voces).
 
 ```
-                 ┌─ lector 2A03 ─┐                    ┌─ escritor 2A03 ─┐
-IN.vgm / .vgz ──▶├─ lector DMG ──┤──▶ estado musical ─▶├─ escritor DMG ──┤──▶ OUT.vgm
-                 └─ lector SN ───┘   (3 tonos, ruido,  └─ escritor SN ───┘
-                                      muestras)
+                 ┌─ lector 2A03 ─┐                      ┌─ escritor 2A03 ─┐
+                 ├─ lector DMG ──┤                      ├─ escritor DMG ──┤
+IN.vgm / .vgz ──▶├─ lector SN ───┤──▶ estado musical ──▶├─ escritor SN ───┤──▶ OUT.vgm
+                 └─ lector MD ───┘   (N tonos, ruido,   └─ escritor MD ───┘
+                                      muestras, pan)
 ```
 
-Cada chip es un lector y un escritor del mismo modelo, de modo que las seis
-direcciones son tres lectores y tres escritores, y un chip nuevo es un lector y
-un escritor más, no más parejas escritas a mano.
+Cada chip es un lector y un escritor del mismo modelo, de modo que las doce
+direcciones son cuatro lectores y cuatro escritores, y un chip nuevo es un lector
+y un escritor más, no más parejas escritas a mano.
 
 ## La biblioteca
 
@@ -88,6 +91,8 @@ soulconverter convert tema.gb.vgz -o tema.nes.vgz
 # Cualquier otra dirección, diciendo el destino
 soulconverter convert tema.nes.vgz --to sms
 soulconverter convert tema.sms.vgm --to gb
+soulconverter convert tema.nes.vgz --to md
+soulconverter convert tema.md.vgz --to nes
 
 # Con informe JSON, WAVs de referencia y espectrograma comparativo
 soulconverter convert tema.nes.vgz -o out/tema.gb.vgm --report out --wav --spectrogram
@@ -111,7 +116,7 @@ Desde el repositorio, sin instalar nada: `dotnet run --project src/SoulConverter
 
 | Opción | Efecto |
 |---|---|
-| `--to auto\|nes\|gb\|sms` | chip de destino. `auto` (por defecto) lleva un log de NES al Game Boy y uno de Game Boy a la NES; un log de SN76489 necesita que se lo digas. |
+| `--to auto\|nes\|gb\|sms\|md` | chip de destino (`md` admite los alias `genesis` y `ym2612`). `auto` (por defecto) lleva un log de NES al Game Boy y uno de Game Boy a la NES; los logs de SN76489 y Mega Drive necesitan que indiques destino. |
 | `--tick-hz N` | resolución de la rejilla de conversión (60 Hz por defecto, de 1 a 1000). Súbelo si el tema usa arpegios rápidos. |
 | `--volume-mode retrigger` | (por defecto, destino Game Boy) volumen fijo por tick igual al del origen, re-disparando el canal cada vez que cambia. Sigue la dinámica con precisión, a costa de más bytes. |
 | `--volume-mode envelope` | traslada la envolvente del origen a la unidad de envolvente del Game Boy una sola vez por nota. Sale más pequeño y no chasquea. |
@@ -136,13 +141,14 @@ lote falló, `1` si falló todo.
 
 Las voces se emparejan por posición en los tres chips:
 
-| Estado musical | NES 2A03 | Game Boy DMG | SN76489 |
-|---|---|---|---|
-| tono 1 | Pulse 1 (`$4000-$4003`) | CH1 square (`$FF10-$FF14`) | tono 0 |
-| tono 2 | Pulse 2 (`$4004-$4007`) | CH2 square (`$FF16-$FF19`) | tono 1 |
-| tono 3 | Triangle (`$4008-$400B`) | CH3 wave (`$FF1A-$FF1E` + wave RAM) | tono 2 |
-| ruido | Noise (`$400C-$400F`) | CH4 noise (`$FF20-$FF23`) | ruido |
-| muestras | DMC / DPCM (`$4010-$4013`) | no hay: se re-sintetizan (ver abajo) | no hay: se descartan |
+| Estado musical | NES 2A03 | Game Boy DMG | SN76489 | Mega Drive (YM2612 + SN76489) |
+|---|---|---|---|---|
+| tono 1 | Pulse 1 (`$4000-$4003`) | CH1 square (`$FF10-$FF14`) | tono 0 | FM 1 (parche adaptado al timbre) |
+| tono 2 | Pulse 2 (`$4004-$4007`) | CH2 square (`$FF16-$FF19`) | tono 1 | FM 2 (parche adaptado al timbre) |
+| tono 3 | Triangle (`$4008-$400B`) | CH3 wave (`$FF1A-$FF1E` + wave RAM) | tono 2 | FM 3 (triángulo/onda cálida) |
+| tonos extra | reducidos a 3 voces | reducidos a 3 voces | reducidos a 3 voces | FM 4-6 + PSG 0-2 |
+| ruido | Noise (`$400C-$400F`) | CH4 noise (`$FF20-$FF23`) | ruido | SN76489 integrado (ruido) |
+| muestras | DMC / DPCM (`$4010-$4013`) | no hay: se re-sintetizan (ver abajo) | no hay: se descartan | FM 6 en modo DAC (`0x2B` + banco `0x67`) |
 
 El sweep, las envolventes, el length counter y el linear counter del origen se
 resuelven al reproducirlo; al destino le llega ya el resultado, como cambios de
@@ -181,6 +187,32 @@ frecuencias fijas del PSG; el modo corto de la NES y el LFSR de 7 bits del Game
 Boy pasan a ruido periódico. **Solo se escriben los canales que suenan alguna
 vez**, de modo que un efecto de sonido convertido ocupa esos canales y no los que
 su log solo prepara o silencia.
+
+### Hacia la Mega Drive
+
+Emite un VGM sin comprimir que declara el **YM2612** (`7670454 Hz`) y el
+**SN76489** (`3579545 Hz`). Cada voz tonal va a un canal FM con un parche de
+dos operadores en algoritmo 2 adaptado al timbre original (pulsos al 12.5 %,
+25 % y 50 %, triángulo cálido y aproximación de tabla de ondas), conservando la
+dinámica de volumen en pasos de 0,75 dB (`TL`), el paneo estéreo (`L`/`R`) y el
+punto de bucle (`0x1C`). El ruido se dirige al SN76489 integrado (usando el tono
+2 silenciado como reloj si la frecuencia cae lejos de las tres tasas fijas). Las
+muestras DPCM de la NES se transcodifican a un banco PCM (`0x67` tipo `0x00`) y
+se reproducen de forma nativa en el canal 6 del YM2612 en modo DAC (`0x2B = 0x80`,
+`0xE0` y `0x80-0x8F`) sin robar ningún canal melódico.
+
+### Desde la Mega Drive (reducción de polifonía)
+
+El lector reproduce los 6 canales FM (incluyendo el modo especial del canal 3),
+los 8 algoritmos, las envolventes ADSR por operador, el brillo de los moduladores
+(que orienta la elección de ciclo de trabajo en destinos de pulso), el modo DAC
+del canal 6 (tanto `0x67`/`0xE0`/`0x80-0x8F` como los comandos de stream DAC
+`0x90-0x95`, que entran en el clasificador de percusión para Game Boy; los
+bloques PCM comprimidos `0x67` de tipo `0x40-0x7F` se omiten) y las escrituras
+del SN76489 compañero. Cuando el tema supera las 3 voces tonales de un destino de
+8 bits, el reductor de polifonía colapsa primero las pistas de *chorus* desafinado
+y los ecos con retardo, asigna roles (bajo al triángulo/onda, melodía al pulso 1
+y armonía al pulso 2) y prioriza los ataques activos sobre las colas de *release*.
 
 ## La quinta voz: el DPCM en los otros canales
 

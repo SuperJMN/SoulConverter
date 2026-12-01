@@ -196,7 +196,7 @@ internal static class Allocator
         // was: exactly what someone needs to decide whether to switch it on.
         if (hits.Count != 0)
         {
-            result.Analyses = Dpcm.AnalyzeAll(rom, hits.Select(hit => hit.Sample), overrides);
+            result.Analyses = Dpcm.AnalyzeAll(rom, hits.Select(hit => hit.Sample), overrides, timeline.PcmSamples);
         }
 
         if (!preset.Enabled || hits.Count == 0)

@@ -223,10 +223,12 @@ public static class VgmConverter
 
             offset += command switch
             {
-                0xB3 or 0xB4 or 0x61 => 3,
-                0x50 or 0x4F => 2,
+                0xB3 or 0xB4 or 0x52 or 0x53 or 0x61 => 3,
+                0x50 or 0x4F or 0x94 => 2,
                 0x67 => 7 + (int)BitConverter.ToUInt32(vgm, offset + 3),
-                0xE0 => 5,
+                0xE0 or 0x90 or 0x91 or 0x95 => 5,
+                0x92 => 6,
+                0x93 => 11,
                 _ => 1,
             };
         }

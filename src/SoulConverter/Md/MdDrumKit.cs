@@ -52,7 +52,7 @@ internal static class MdDrumKit
     ];
 
     private const double KickDurationSeconds = 0.145;
-    private const double SnareDurationSeconds = 0.215;
+    private const double SnareDurationSeconds = 0.172;
     private const double SoftVelocityMax = 0.42;
     private const double MediumVelocityMax = 0.74;
 
@@ -126,102 +126,176 @@ internal static class MdDrumKit
         return pcm;
     }
 
-    // Classic 80s gated-reverb Genesis snare (LinnDrum / Streets of Rage style):
-    // short acoustic drumhead thwack (no long electronic sine beep) + crisp snare-wire slap +
-    // dense multi-tap room noise inside a flat-top gated envelope that slams shut cleanly.
+    // Warm, woody 16-bit Mega Drive studio snare (Sonic 2 / classic 80s acoustic-cavity style):
+    // energy concentrated in the 140-800 Hz woody drum shell & cavity resonances with controlled
+    // snare-wire rattle and multi-tap studio room reflections instead of harsh white-noise hiss.
     private static byte[] SynthesizeSnare(double gain)
     {
         var length = (int)Math.Round(SnareDurationSeconds * DacRateHz);
-        var pcm = new byte[length];
-        var rawBuffer = new double[length];
-        var headPhase = 0.0;
-        var mode1Phase = 0.0;
-        var mode2Phase = 0.0;
-        var fadeSamples = (int)Math.Round(0.018 * DacRateHz);
+        const int warmup = 128;
+        var noise = new double[length + warmup];
         var state = 0x534E4152u; // deterministic PRNG state
-        var prevNoise = 0.0;
-        var hpWire = 0.0;
-        var hpRoom = 0.0;
-        var lpRoom = 0.0;
+        for (var i = 0; i < noise.Length; i++)
+        {
+            noise[i] = NextNoise(ref state);
+        }
 
-        // High-pass for crisp snare wire slap (~1.6 kHz) and band-shaped room noise (~550 Hz - 4.2 kHz).
-        const double hpWireAlpha = 0.48;
-        const double hpRoomAlpha = 0.74;
-        const double lpRoomAlpha = 0.72;
+        // Unit-RMS 2-pole RBJ bandpass cavity noise bands so mix weights control band energy directly.
+        var cSub = BandpassNormalized(noise, 106.0, 2.2, warmup);
+        var cBody = BandpassNormalized(noise, 245.0, 2.0, warmup);
+        var cWood1 = BandpassNormalized(noise, 545.0, 2.4, warmup);
+        var cWood2 = BandpassNormalized(noise, 685.0, 3.0, warmup);
+        var cWire = BandpassNormalized(noise, 1250.0, 1.8, warmup);
+        var cSizzle = BandpassNormalized(noise, 2600.0, 1.4, warmup);
 
-        // Early room reflections (in samples at 11025 Hz: ~9, 17, 29, 43 ms) for 80s room density.
+        // Multi-tap studio room built predominantly from the warm woody mid-cavity bands.
+        var roomSource = new double[length];
+        for (var i = 0; i < length; i++)
+        {
+            roomSource[i] = (cSub[i] * 0.72)
+                + (cBody[i] * 1.75)
+                + (cWood1[i] * 1.12)
+                + (cWood2[i] * 0.65)
+                + (cWire[i] * 0.14)
+                + (cSizzle[i] * 0.22);
+        }
+
+        // Early room reflections (in samples at 11025 Hz: ~6, 13.5, 23, 35, 50 ms).
         ReadOnlySpan<(int Delay, double Weight)> taps =
         [
-            (99, 0.42),
-            (187, 0.34),
-            (320, 0.26),
-            (474, 0.20),
+            (67, 0.48),
+            (149, 0.39),
+            (257, 0.31),
+            (389, 0.23),
+            (547, 0.16),
         ];
 
-        var roomDry = new double[length];
+        var rawBuffer = new double[length];
+        var subPhase = 0.0;
+        var shellPhase = 0.0;
+        var woodPhase = 0.0;
+        var fadeSamples = (int)Math.Round(0.015 * DacRateHz);
+        var peak = 0.0;
+
         for (var i = 0; i < length; i++)
         {
             var t = i / DacRateHz;
 
-            // Punchy 80s snare shell ("thwack/pock") dropping 255 -> 175 Hz with woody membrane
-            // modes: strong enough to read immediately as a real acoustic snare instead of noise.
-            var headFreq = 175.0 + (80.0 * Math.Exp(-t / 0.011));
-            headPhase += (2.0 * Math.PI * headFreq) / DacRateHz;
-            mode1Phase += (2.0 * Math.PI * (headFreq * 1.59)) / DacRateHz;
-            mode2Phase += (2.0 * Math.PI * (headFreq * 2.14)) / DacRateHz;
-            var head = (Math.Sin(headPhase) * Math.Exp(-t / 0.036) * 0.85)
-                + (Math.Sin(mode1Phase) * Math.Exp(-t / 0.018) * 0.28)
-                + (Math.Sin(mode2Phase) * Math.Exp(-t / 0.011) * 0.14);
+            // Acoustic snare shell modes:
+            // 1) bottom resonant head low thump (~125 -> 100 Hz)
+            // 2) main wooden batter shell (~303 -> 235 Hz)
+            // 3) woody hoop/shell knock (~760 -> 675 Hz)
+            var subFreq = 100.0 + (25.0 * Math.Exp(-t / 0.016));
+            var shellFreq = 235.0 + (68.0 * Math.Exp(-t / 0.012));
+            var woodFreq = 675.0 + (85.0 * Math.Exp(-t / 0.009));
+            subPhase += (2.0 * Math.PI * subFreq) / DacRateHz;
+            shellPhase += (2.0 * Math.PI * shellFreq) / DacRateHz;
+            woodPhase += (2.0 * Math.PI * woodFreq) / DacRateHz;
 
-            var white = NextNoise(ref state);
-            hpWire = hpWireAlpha * (hpWire + white - prevNoise);
-            hpRoom = hpRoomAlpha * (hpRoom + white - prevNoise);
-            prevNoise = white;
-            lpRoom += lpRoomAlpha * (hpRoom - lpRoom);
+            var shell = (Math.Sin(subPhase) * Math.Exp(-t / 0.038) * 1.15)
+                + (Math.Sin(shellPhase) * Math.Exp(-t / 0.038) * 2.95)
+                + (Math.Sin(woodPhase) * Math.Exp(-t / 0.022) * 1.35);
 
-            // Initial sharp stick + wire crack in the first ~18 ms.
-            var snap = hpWire * Math.Exp(-t / 0.015) * 0.85;
+            // Punchy woody stick-crack transient (~5 ms) preserves natural acoustic crest factor.
+            var stick = ((cBody[i] * 1.70)
+                + (cWood1[i] * 1.50)
+                + (cWood2[i] * 1.05)
+                + (cWire[i] * 0.20)
+                + (cSizzle[i] * 0.62)) * Math.Exp(-t / 0.0045);
 
-            // Feed band-shaped noise into the multi-tap room buffer.
-            roomDry[i] = lpRoom;
-            var room = lpRoom;
+            // Warm cavity resonance + restrained snare-wire rattle.
+            var body = ((cSub[i] * 1.05)
+                + (cBody[i] * 2.25)
+                + (cWood1[i] * 1.30)
+                + (cWood2[i] * 0.72)
+                + (cWire[i] * 0.10)
+                + (cSizzle[i] * 0.22)) * Math.Exp(-t / 0.052);
+
+            // Studio room bloom (~9 ms rise, ~88 ms warm decay).
+            var room = roomSource[i] * 0.35;
             for (var tap = 0; tap < taps.Length; tap++)
             {
                 var idx = i - taps[tap].Delay;
                 if (idx >= 0)
                 {
-                    room += roomDry[idx] * taps[tap].Weight;
+                    room += roomSource[idx] * taps[tap].Weight;
                 }
             }
 
-            // Classic 80s gated reverb envelope: holds wide behind the shell punch until ~105 ms, then gates shut.
-            double gateEnv;
-            if (t < 0.105)
-            {
-                gateEnv = 0.65 + (0.35 * Math.Exp(-t / 0.040));
-            }
-            else
-            {
-                var gateProgress = Math.Clamp((t - 0.105) / 0.075, 0.0, 1.0);
-                gateEnv = 0.67 * Math.Pow(1.0 - gateProgress, 2.4);
-            }
+            var roomEnv = (1.0 - Math.Exp(-t / 0.009)) * Math.Exp(-t / 0.088);
+            var roomSignal = room * 0.34 * roomEnv;
 
-            var gatedRoom = room * gateEnv * 0.44;
-            rawBuffer[i] = head + snap + gatedRoom;
-        }
+            // Gentle analog tape warmth without flattening the initial crack.
+            var mixed = Math.Tanh((shell + stick + body + roomSignal) * 0.14);
 
-        for (var i = 0; i < length; i++)
-        {
             var attack = i < 2 ? (i + 1) / 2.0 : 1.0;
             var remaining = length - 1 - i;
             var tail = remaining < fadeSamples ? 0.5 * (1.0 - Math.Cos(Math.PI * remaining / fadeSamples)) : 1.0;
+            var shaped = mixed * attack * tail;
+            rawBuffer[i] = shaped;
+            var abs = Math.Abs(shaped);
+            if (abs > peak)
+            {
+                peak = abs;
+            }
+        }
 
-            // Warm 80s console/DAC saturation.
-            var shaped = Math.Tanh(rawBuffer[i] * 1.35) * attack * tail * gain;
-            pcm[i] = ToUnsigned8(shaped);
+        var scale = peak > 1e-9 ? (0.98 * gain) / peak : 0.0;
+        var pcm = new byte[length];
+        for (var i = 0; i < length; i++)
+        {
+            pcm[i] = ToUnsigned8(rawBuffer[i] * scale);
         }
 
         return pcm;
+    }
+
+    // 2-pole RBJ constant-0dB-peak bandpass filter, pre-warmed by warmup samples and normalized to unit RMS.
+    private static double[] BandpassNormalized(double[] input, double centerHz, double q, int warmup)
+    {
+        var w0 = (2.0 * Math.PI * centerHz) / DacRateHz;
+        var alpha = Math.Sin(w0) / (2.0 * q);
+        var cosW0 = Math.Cos(w0);
+        var a0 = 1.0 + alpha;
+        var b0 = alpha / a0;
+        var b2 = -alpha / a0;
+        var a1 = (-2.0 * cosW0) / a0;
+        var a2 = (1.0 - alpha) / a0;
+
+        var output = new double[input.Length - warmup];
+        var x1 = 0.0;
+        var x2 = 0.0;
+        var y1 = 0.0;
+        var y2 = 0.0;
+        var sumSq = 0.0;
+
+        for (var i = 0; i < input.Length; i++)
+        {
+            var x = input[i];
+            var y = (b0 * x) + (b2 * x2) - (a1 * y1) - (a2 * y2);
+            x2 = x1;
+            x1 = x;
+            y2 = y1;
+            y1 = y;
+
+            if (i >= warmup)
+            {
+                output[i - warmup] = y;
+                sumSq += y * y;
+            }
+        }
+
+        var rms = Math.Sqrt(sumSq / output.Length);
+        if (rms > 1e-9)
+        {
+            var invRms = 1.0 / rms;
+            for (var i = 0; i < output.Length; i++)
+            {
+                output[i] *= invRms;
+            }
+        }
+
+        return output;
     }
 
     // Deterministic xorshift32 PRNG returning values in [-1, 1].

@@ -59,16 +59,19 @@ public sealed class CommandLineTests : IDisposable
     }
 
     [Theory]
-    [InlineData("sms", SoundChip.Sn76489)]
-    [InlineData("gb", SoundChip.GameBoyDmg)]
-    [InlineData("nes", SoundChip.Nes2A03)]
-    public void The_target_chip_can_be_named(string name, SoundChip chip)
+    [InlineData("sms", "sms", SoundChip.Sn76489)]
+    [InlineData("gb", "gb", SoundChip.GameBoyDmg)]
+    [InlineData("nes", "nes", SoundChip.Nes2A03)]
+    [InlineData("md", "md", SoundChip.MegaDriveYm2612)]
+    [InlineData("genesis", "md", SoundChip.MegaDriveYm2612)]
+    [InlineData("ym2612", "md", SoundChip.MegaDriveYm2612)]
+    public void The_target_chip_can_be_named(string name, string suffix, SoundChip chip)
     {
         var source = Source("tune.vgm", DemoSongs.FourChannel());
 
         Assert.Equal(0, Run("convert", source, "--to", name, "--quiet"));
 
-        Assert.Equal(chip, VgmConverter.DetectChip(File.ReadAllBytes(At($"tune.{name}.vgm"))));
+        Assert.Equal(chip, VgmConverter.DetectChip(File.ReadAllBytes(At($"tune.{suffix}.vgm"))));
     }
 
     [Fact]
@@ -78,7 +81,17 @@ public sealed class CommandLineTests : IDisposable
 
         Assert.Equal(1, Run("convert", source, "--quiet"));
 
-        Assert.Contains("--to nes or --to gb", error.ToString(), StringComparison.Ordinal);
+        Assert.Contains("--to nes, --to gb or --to md", error.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_mega_drive_log_needs_its_target_named()
+    {
+        var source = Source("tune.md.vgm", ScoreEncoder.Encode(SoundChip.MegaDriveYm2612, Score.Tune));
+
+        Assert.Equal(1, Run("convert", source, "--quiet"));
+
+        Assert.Contains("--to nes, --to gb or --to sms", error.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]

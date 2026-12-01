@@ -20,7 +20,8 @@ internal static class DmgWriter
 
     public static ChipWriteResult Write(MusicalTimeline source, ConversionOptions options)
     {
-        var timeline = source.ToGrid();
+        var reduction = PolyphonyReducer.Reduce(source, maxTones: 3);
+        var timeline = reduction.Timeline.ToGrid();
         var preset = Preset.For(options.Dpcm);
         var plan = Allocator.Plan(timeline, timeline.Log.DpcmRom, preset, options.DpcmRoles);
         var stats = new MappingStats();
@@ -74,6 +75,15 @@ internal static class DmgWriter
         }
 
         result.Sections["noise_mapping_cents"] = noiseMapping;
+        if (reduction.Stats is { } polyStats)
+        {
+            result.Sections["polyphony"] = polyStats.ToJson();
+            if (polyStats.ToWarning(SoundChip.GameBoyDmg) is { } polyWarning)
+            {
+                result.Warnings.Add(polyWarning);
+            }
+        }
+
         AddWarnings(result, timeline, plan, stats);
         return result;
     }
@@ -84,9 +94,10 @@ internal static class DmgWriter
         var directDacWrites = log.Writes.Count(write => log.Chip == SoundChip.Nes2A03 && write.Register == 0x11);
         if (!plan.Preset.Enabled && (log.DpcmRom.Count != 0 || plan.Stats.Hits != 0))
         {
+            var sampleKind = log.Chip == SoundChip.MegaDriveYm2612 ? "YM2612 DAC" : "DPCM";
             result.Warnings.Add(new ConversionWarning(
                 WarningCodes.DpcmDropped,
-                $"DPCM dropped: {log.Dropped.DpcmRegisterWrites} register writes and {log.DpcmRom.Count} bytes of sample data over " +
+                $"{sampleKind} dropped: {log.Dropped.DpcmRegisterWrites} register writes and {(log.Chip == SoundChip.MegaDriveYm2612 ? log.PcmBank.Count : log.DpcmRom.Count)} bytes of sample data over " +
                 $"{plan.Stats.Hits} hits. The Game Boy has no sample channel; re-synthesise them with the safe, balanced or full DPCM strategy."));
         }
         else if (plan.Stats.Hits != 0)
@@ -142,6 +153,13 @@ internal static class DmgWriter
             result.Warnings.Add(new ConversionWarning(
                 WarningCodes.Dynamics,
                 "the third tone plays on the wave channel, which only has four volume levels"));
+        }
+
+        if (timeline.Frames.Any(frame => frame.StereoSplit))
+        {
+            result.Warnings.Add(new ConversionWarning(
+                WarningCodes.Stereo,
+                "stereo panning plays as center-panned mono on the Game Boy DMG"));
         }
     }
 

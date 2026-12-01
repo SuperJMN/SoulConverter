@@ -6,8 +6,8 @@
     <IsPackable>true</IsPackable>
     <PackageId>SoulConverter</PackageId>
     <Authors>José Manuel Nieto</Authors>
-    <Description>Converts VGM music and sound-effect logs between the NES 2A03, the Game Boy DMG and the SN76489 (Master System, Game Gear), any chip to any other, in memory.</Description>
-    <PackageTags>vgm;chiptune;nes;2a03;gameboy;dmg;sn76489;master-system;game-gear;audio</PackageTags>
+    <Description>Converts VGM music and sound-effect logs between the NES 2A03, the Game Boy DMG, the SN76489 (Master System, Game Gear) and the Sega Mega Drive (YM2612 + SN76489), any chip to any other, in memory.</Description>
+    <PackageTags>vgm;chiptune;nes;2a03;gameboy;dmg;sn76489;master-system;game-gear;megadrive;genesis;ym2612;audio</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageProjectUrl>https://github.com/SuperJMN/SoulConverter</PackageProjectUrl>

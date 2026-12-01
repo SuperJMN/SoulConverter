@@ -1,5 +1,6 @@
 using SoulConverter.Analysis;
 using SoulConverter.Dmg;
+using SoulConverter.Md;
 using SoulConverter.Nes;
 using SoulConverter.Sn;
 using SoulConverter.Vgm;
@@ -9,7 +10,7 @@ namespace SoulConverter.Model;
 /// <summary>The chips SoulConverter knows. Adding one is adding an entry here.</summary>
 internal static class ChipFormats
 {
-    private static readonly IChipFormat[] All = [new NesFormat(), new DmgFormat(), new SnFormat()];
+    private static readonly IChipFormat[] All = [new NesFormat(), new DmgFormat(), new SnFormat(), new MdFormat()];
 
     public static IChipFormat For(SoundChip chip) =>
         All.FirstOrDefault(format => format.Chip == chip) ?? throw new ArgumentOutOfRangeException(nameof(chip), chip, "Unknown sound chip.");
@@ -47,5 +48,16 @@ internal static class ChipFormats
 
         public RenderedAudio Render(VgmLog log, MusicalTimeline? timeline, double tickHz) =>
             TimelineSynth.Render(timeline ?? SnPsg.Replay(log, tickHz));
+    }
+
+    private sealed class MdFormat : IChipFormat
+    {
+        public SoundChip Chip => SoundChip.MegaDriveYm2612;
+
+        public MusicalTimeline Read(VgmLog log, ConversionOptions options) => Ym2612.Replay(log, options.TickHz);
+
+        public ChipWriteResult Write(MusicalTimeline timeline, ConversionOptions options) => MdWriter.Write(timeline, options);
+
+        public RenderedAudio Render(VgmLog log, MusicalTimeline? timeline, double tickHz) => MdSynth.Render(log, timeline, tickHz);
     }
 }

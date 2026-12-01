@@ -49,6 +49,9 @@ public static class WarningCodes
     /// <summary>A voice lost its volume control or part of its dynamics.</summary>
     public const string Dynamics = "dynamics";
 
+    /// <summary>The source used more simultaneous tonal voices than the target has, so polyphony was reduced.</summary>
+    public const string PolyphonyReduced = "polyphony-reduced";
+
     /// <summary>The renders of the two logs differ noticeably (only with <see cref="ConversionOptions.Analyze"/>).</summary>
     public const string Metrics = "metrics";
 }

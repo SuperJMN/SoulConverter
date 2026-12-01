@@ -13,6 +13,7 @@ internal sealed class VgmWriter(SoundChip chip)
     public const int NesClockHz = 1789773;
     public const int DmgClockHz = 4194304;
     public const int SnClockHz = 3579545;
+    public const int Ym2612ClockHz = 7670454;
 
     private const int HeaderSize = 0x100;
     private const int MaxWait = 0xFFFF;
@@ -86,12 +87,89 @@ internal sealed class VgmWriter(SoundChip chip)
                 data.Add(0xB3);
                 data.Add((byte)register);
                 break;
-            default:
+            case SoundChip.Sn76489:
                 data.Add(0x50);
                 break;
+            default:
+                throw new InvalidOperationException($"Use the chip-specific write methods for {chip.DisplayName()}.");
         }
 
         data.Add((byte)value);
+        RegisterWrites++;
+    }
+
+    public void WriteYm2612(int port, int register, int value)
+    {
+        if (chip != SoundChip.MegaDriveYm2612)
+        {
+            throw new InvalidOperationException("YM2612 writes require a Mega Drive target.");
+        }
+
+        data.Add(port == 0 ? (byte)0x52 : (byte)0x53);
+        data.Add((byte)register);
+        data.Add((byte)value);
+        RegisterWrites++;
+    }
+
+    public void WritePsg(int value)
+    {
+        if (chip is not (SoundChip.Sn76489 or SoundChip.MegaDriveYm2612))
+        {
+            throw new InvalidOperationException("SN76489 writes require an SN76489 or Mega Drive target.");
+        }
+
+        data.Add(0x50);
+        data.Add((byte)value);
+        RegisterWrites++;
+    }
+
+    public void WritePcmDataBank(ReadOnlySpan<byte> pcm)
+    {
+        if (chip != SoundChip.MegaDriveYm2612)
+        {
+            throw new InvalidOperationException("YM2612 PCM data banks require a Mega Drive target.");
+        }
+
+        data.Add(0x67);
+        data.Add(0x66);
+        data.Add(0x00);
+        var length = pcm.Length;
+        data.Add((byte)(length & 0xFF));
+        data.Add((byte)((length >> 8) & 0xFF));
+        data.Add((byte)((length >> 16) & 0xFF));
+        data.Add((byte)((length >> 24) & 0xFF));
+        data.AddRange(pcm);
+    }
+
+    public void SeekPcmBank(int offset)
+    {
+        if (chip != SoundChip.MegaDriveYm2612)
+        {
+            throw new InvalidOperationException("PCM bank seeks require a Mega Drive target.");
+        }
+
+        data.Add(0xE0);
+        data.Add((byte)(offset & 0xFF));
+        data.Add((byte)((offset >> 8) & 0xFF));
+        data.Add((byte)((offset >> 16) & 0xFF));
+        data.Add((byte)((offset >> 24) & 0xFF));
+    }
+
+    /// <summary>Emits a VGM <c>0x80</c>-<c>0x8F</c> command: write one byte from the PCM bank to DAC and wait 0..15 samples.</summary>
+    public void WriteDacAndWait(int waitSamples)
+    {
+        if (chip != SoundChip.MegaDriveYm2612)
+        {
+            throw new InvalidOperationException("YM2612 DAC commands require a Mega Drive target.");
+        }
+
+        if (waitSamples is < 0 or > 15)
+        {
+            throw new ArgumentOutOfRangeException(nameof(waitSamples), waitSamples, "DAC wait must be between 0 and 15 samples.");
+        }
+
+        data.Add((byte)(0x80 | waitSamples));
+        sample += waitSamples;
         RegisterWrites++;
     }
 
@@ -125,10 +203,16 @@ internal sealed class VgmWriter(SoundChip chip)
             case SoundChip.GameBoyDmg:
                 Put(header, 0x80, DmgClockHz);
                 break;
-            default:
+            case SoundChip.Sn76489:
                 Put(header, 0x0C, SnClockHz);
                 header[0x28] = 0x09; // the Sega PSG's feedback pattern
                 header[0x2A] = 16;   // and its 16-bit shift register
+                break;
+            case SoundChip.MegaDriveYm2612:
+                Put(header, 0x0C, SnClockHz);
+                Put(header, 0x2C, Ym2612ClockHz);
+                header[0x28] = 0x09;
+                header[0x2A] = 16;
                 break;
         }
 
@@ -152,6 +236,7 @@ internal sealed class VgmWriter(SoundChip chip)
         {
             SoundChip.Nes2A03 => "NES",
             SoundChip.GameBoyDmg => "Game Boy",
+            SoundChip.MegaDriveYm2612 => "Sega Mega Drive",
             _ => "Sega Master System",
         };
         fields[5] = string.Empty;

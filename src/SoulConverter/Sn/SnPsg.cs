@@ -20,7 +20,9 @@ internal sealed class SnPsg
     private int stereo = 0xFF;
     private bool noiseRestarted;
 
-    private SnPsg(double clockHz) => this.clockHz = clockHz;
+    internal SnPsg(double clockHz) => this.clockHz = clockHz;
+
+    public void WriteStereo(int value) => stereo = value;
 
     /// <summary>The linear amplitude (0-1) of an attenuation: 2 dB per step, 15 is off.</summary>
     public static double Amplitude(int attenuation) =>
@@ -75,7 +77,7 @@ internal sealed class SnPsg
 
     // A byte with bit 7 set latches a register (%1cctdddd: channel, type, low data); one without
     // carries the upper bits of the latched tone period, or replaces the latched 4-bit register.
-    private void Write(int value)
+    internal void Write(int value)
     {
         if ((value & 0x80) != 0)
         {
@@ -105,13 +107,15 @@ internal sealed class SnPsg
         }
     }
 
-    private MusicalFrame Snapshot(int index, int sample)
+    internal MusicalFrame Snapshot(int index, int sample)
     {
         var tones = new ToneVoice[3];
         var split = false;
         for (var channel = 0; channel < 3; channel++)
         {
-            var routed = Routed(channel);
+            var panLeft = ((stereo >> (channel + 4)) & 1) != 0;
+            var panRight = ((stereo >> channel) & 1) != 0;
+            var routed = panLeft || panRight;
             var volume = routed ? Volume(attenuations[channel]) : 0;
             var amplitude = routed ? Amplitude(attenuations[channel]) : 0.0;
 
@@ -124,12 +128,16 @@ internal sealed class SnPsg
                 Duty: 2,
                 Timbre: Timbre.Square,
                 Addressed: addressed[channel],
-                Amplitude: amplitude);
-            split |= playing && OneSided(channel);
+                Amplitude: amplitude,
+                PanLeft: panLeft,
+                PanRight: panRight);
+            split |= playing && panLeft != panRight;
         }
 
         var rate = noiseControl & 3;
-        var noiseRouted = Routed(3);
+        var noisePanLeft = ((stereo >> 7) & 1) != 0;
+        var noisePanRight = ((stereo >> 3) & 1) != 0;
+        var noiseRouted = noisePanLeft || noisePanRight;
         var noiseVolume = noiseRouted ? Volume(attenuations[3]) : 0;
         var noiseAmplitude = noiseRouted ? Amplitude(attenuations[3]) : 0.0;
         var clockRate = rate == 3 ? (periods[2] > 0 ? ToneFrequency(2) : 0.0) : clockHz / (512 << rate);
@@ -141,8 +149,10 @@ internal sealed class SnPsg
             Retriggered: noiseRestarted,
             RateIndex: rate,
             Addressed: addressed[3],
-            Amplitude: noiseAmplitude);
-        split |= noise.Playing && OneSided(3);
+            Amplitude: noiseAmplitude,
+            PanLeft: noisePanLeft,
+            PanRight: noisePanRight);
+        split |= noise.Playing && noisePanLeft != noisePanRight;
         noiseRestarted = false;
 
         return new MusicalFrame
@@ -158,9 +168,4 @@ internal sealed class SnPsg
     }
 
     private double ToneFrequency(int channel) => clockHz / (32.0 * periods[channel]);
-
-    // The Game Gear stereo byte: bits 0-3 route channels 0-3 to the right, bits 4-7 to the left.
-    private bool Routed(int channel) => (stereo & (0x11 << channel)) != 0;
-
-    private bool OneSided(int channel) => ((stereo >> channel) & 1) != ((stereo >> (channel + 4)) & 1);
 }

@@ -330,7 +330,8 @@ internal static class Dpcm
     public static OrderedDictionary<SampleRef, SampleAnalysis> AnalyzeAll(
         DpcmRom rom,
         IEnumerable<SampleRef> refs,
-        IReadOnlyDictionary<int, DpcmRole>? overrides)
+        IReadOnlyDictionary<int, DpcmRole>? overrides,
+        IReadOnlyDictionary<SampleRef, DecodedSample>? preDecoded = null)
     {
         var analyses = new OrderedDictionary<SampleRef, SampleAnalysis>();
         var plays = new Dictionary<SampleRef, int>();
@@ -339,7 +340,9 @@ internal static class Dpcm
             plays[sample] = plays.GetValueOrDefault(sample) + 1;
             if (!analyses.ContainsKey(sample))
             {
-                analyses[sample] = Analyze(rom, sample, overrides is not null && overrides.TryGetValue(sample.Address, out var role) ? role : null);
+                var roleOverride = overrides is not null && overrides.TryGetValue(sample.Address, out var role) ? role : (DpcmRole?)null;
+                var decoded = preDecoded is not null && preDecoded.TryGetValue(sample, out var existing) ? existing : Decode(rom, sample);
+                analyses[sample] = AnalyzeDecoded(decoded, roleOverride);
             }
         }
 
@@ -384,14 +387,13 @@ internal static class Dpcm
         return [.. resampled.Select(value => (int)Math.Clamp(Math.Round((((value / span) * 0.5) + 0.5) * (levels - 1)), 0, levels - 1))];
     }
 
-    private static SampleAnalysis Analyze(DpcmRom rom, SampleRef sample, DpcmRole? roleOverride)
+    private static SampleAnalysis AnalyzeDecoded(DecodedSample decoded, DpcmRole? roleOverride)
     {
-        var decoded = Decode(rom, sample);
         var features = ExtractFeatures(decoded);
         var (role, confidence, reasons) = Classify(features);
         return roleOverride is { } forced
-            ? new SampleAnalysis(sample, decoded, features, forced, 1.0, [$"forced by hand (auto verdict was {role.ToName()})"], Overridden: true)
-            : new SampleAnalysis(sample, decoded, features, role, confidence, reasons);
+            ? new SampleAnalysis(decoded.Ref, decoded, features, forced, 1.0, [$"forced by hand (auto verdict was {role.ToName()})"], Overridden: true)
+            : new SampleAnalysis(decoded.Ref, decoded, features, role, confidence, reasons);
     }
 
     // Re-reads percussion verdicts in the light of how the song uses the sample. In isolation a

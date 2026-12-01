@@ -40,6 +40,7 @@ public static class ScoreEncoder
     {
         SoundChip.Nes2A03 => TestVgm.Nes(Frames(score, [(0x4015, 0x0F)], NesStart, NesStop)),
         SoundChip.GameBoyDmg => TestVgm.Dmg(Frames(score, DmgInit(), DmgStart, DmgStop)),
+        SoundChip.MegaDriveYm2612 => EncodeMd(score),
         _ => TestVgm.Sn([.. Frames(score, [], SnStart, SnStop).Select(frame => frame.Select(write => write.Value).ToArray())]),
     };
 
@@ -141,6 +142,67 @@ public static class ScoreEncoder
     }
 
     private static IEnumerable<(int Address, int Value)> SnStop(int voice) => [(0, 0x9F | (voice << 5))];
+
+    // Writes a score as a Mega Drive VGM: voices 0-2 on YM2612 FM channels 0-2 (Alg 0, OP4 carrier)
+    // and voice 3 on the onboard SN76489 noise channel.
+    private static byte[] EncodeMd(Score score)
+    {
+        var frames = Enumerable.Range(0, score.Frames).Select(_ => new List<byte>()).ToArray();
+        for (var ch = 0; ch < 3; ch++)
+        {
+            frames[0].AddRange(TestVgm.Ym(0, 0xB0 + ch, 0x00)); // Alg 0: OP4 is sole carrier
+            frames[0].AddRange(TestVgm.Ym(0, 0xB4 + ch, 0xC0)); // L+R
+            foreach (var off in new[] { 0x00, 0x04, 0x08, 0x0C })
+            {
+                frames[0].AddRange(TestVgm.Ym(0, 0x30 + off + ch, 0x01)); // MUL = 1
+                frames[0].AddRange(TestVgm.Ym(0, 0x40 + off + ch, 0x7F)); // TL = 127 (silent)
+                frames[0].AddRange(TestVgm.Ym(0, 0x50 + off + ch, 0x1F)); // AR = 31 (instant)
+                frames[0].AddRange(TestVgm.Ym(0, 0x60 + off + ch, 0x00)); // D1R = 0
+                frames[0].AddRange(TestVgm.Ym(0, 0x70 + off + ch, 0x00)); // D2R = 0
+                frames[0].AddRange(TestVgm.Ym(0, 0x80 + off + ch, 0x0F)); // SL = 0, RR = 15
+            }
+        }
+
+        foreach (var note in score.Notes.OrderBy(note => note.StartFrame))
+        {
+            if (note.Voice < 3)
+            {
+                var ch = note.Voice;
+                var block = 0;
+                var fnum = 0;
+                for (var b = 0; b <= 7; b++)
+                {
+                    var candidate = Math.Round(note.Hz * 144.0 * (1 << (21 - b)) / TestVgm.Ym2612Clock);
+                    if (candidate <= 2047)
+                    {
+                        block = b;
+                        fnum = (int)Math.Max(1, candidate);
+                        break;
+                    }
+                }
+
+                var tl = (int)Math.Clamp(Math.Round(-20.0 * Math.Log10(note.Volume / 15.0) / 0.75), 0, 127);
+                frames[note.StartFrame].AddRange(TestVgm.Ym(0, 0x28, ch));
+                frames[note.StartFrame].AddRange(TestVgm.Ym(0, 0xA4 + ch, (block << 3) | (fnum >> 8)));
+                frames[note.StartFrame].AddRange(TestVgm.Ym(0, 0xA0 + ch, fnum & 0xFF));
+                frames[note.StartFrame].AddRange(TestVgm.Ym(0, 0x4C + ch, tl));
+                frames[note.StartFrame].AddRange(TestVgm.Ym(0, 0x28, 0x80 | ch));
+
+                frames[note.EndFrame].AddRange(TestVgm.Ym(0, 0x28, ch));
+                frames[note.EndFrame].AddRange(TestVgm.Ym(0, 0x4C + ch, 0x7F));
+            }
+            else
+            {
+                var atten = (int)Math.Round(10 * Math.Log10(15.0 / note.Volume));
+                var rate = Enumerable.Range(0, 3).MinBy(candidate => Math.Abs(Math.Log(TestVgm.PsgClock / (512 << candidate) / note.Hz)));
+                frames[note.StartFrame].AddRange(TestVgm.PsgWrite(0xE4 | rate));
+                frames[note.StartFrame].AddRange(TestVgm.PsgWrite(0xF0 | atten));
+                frames[note.EndFrame].AddRange(TestVgm.PsgWrite(0xFF));
+            }
+        }
+
+        return TestVgm.Md([.. frames.Select(frame => frame.ToArray())]);
+    }
 }
 
 /// <summary>
@@ -158,6 +220,7 @@ public static class ScoreDecoder
     {
         SoundChip.Nes2A03 => Nes(vgm),
         SoundChip.GameBoyDmg => Dmg(vgm),
+        SoundChip.MegaDriveYm2612 => Md(vgm),
         _ => Sn(vgm),
     };
 
@@ -292,5 +355,153 @@ public static class ScoreDecoder
         VoiceState Tone(int channel) => new(attenuations[channel] < 15 && periods[channel] > 1, TestVgm.PsgClock / (32.0 * Math.Max(1, periods[channel])), Linear(attenuations[channel]));
 
         static double Linear(int attenuation) => attenuation >= 15 ? 0 : 15 * Math.Pow(10, -attenuation / 10.0);
+    }
+
+    // Independent Mega Drive decoder: reads YM2612 FM channels 0-2 and onboard SN76489 noise per 60 Hz frame.
+    private static List<VoiceState[]> Md(byte[] vgm)
+    {
+        var count = Math.Max(1, (int)Math.Ceiling(TestVgm.TotalSamples(vgm) / (double)TestVgm.FrameSamples));
+        var frames = Enumerable.Range(0, count).Select(_ => new List<CommandWrite>()).ToList();
+        foreach (var write in TestVgm.AllWrites(vgm))
+        {
+            frames[Math.Min(count - 1, write.Sample / TestVgm.FrameSamples)].Add(write);
+        }
+
+        var fnum = new int[6];
+        var block = new int[6];
+        var latch = new int[6];
+        var alg = new int[6];
+        var pan = new[] { 0xC0, 0xC0, 0xC0, 0xC0, 0xC0, 0xC0 };
+        var keyMask = new int[6];
+        var tl = Enumerable.Range(0, 6).Select(_ => new[] { 127, 127, 127, 127 }).ToArray();
+        var mul = Enumerable.Range(0, 6).Select(_ => new[] { 1, 1, 1, 1 }).ToArray();
+        int[] slotToOp = [0, 2, 1, 3];
+        int[] carrierMasks = [0x08, 0x08, 0x08, 0x08, 0x0A, 0x0E, 0x0E, 0x0F];
+
+        var psgPeriods = new int[3];
+        int[] psgAtten = [15, 15, 15, 15];
+        var psgNoiseCtrl = 0;
+        var psgLatched = 0;
+
+        var states = new List<VoiceState[]>(count);
+        foreach (var frame in frames)
+        {
+            foreach (var write in frame)
+            {
+                if (write.Command == 0x50)
+                {
+                    var v = write.Value;
+                    psgLatched = (v & 0x80) != 0 ? (v >> 4) & 7 : psgLatched;
+                    var ch = psgLatched >> 1;
+                    if ((psgLatched & 1) != 0)
+                    {
+                        psgAtten[ch] = v & 0x0F;
+                    }
+                    else if (ch == 3)
+                    {
+                        psgNoiseCtrl = v & 7;
+                    }
+                    else
+                    {
+                        psgPeriods[ch] = (v & 0x80) != 0 ? (psgPeriods[ch] & 0x3F0) | (v & 0x0F) : (psgPeriods[ch] & 0x00F) | ((v & 0x3F) << 4);
+                    }
+
+                    continue;
+                }
+
+                if (write.Command is not (0x52 or 0x53))
+                {
+                    continue;
+                }
+
+                var port = write.Command == 0x53 ? 1 : 0;
+                var reg = write.Register & 0xFF;
+                if (port == 0 && reg == 0x28)
+                {
+                    var raw = write.Value & 7;
+                    var ch = raw is 0 or 1 or 2 ? raw : raw is 4 or 5 or 6 ? raw - 1 : -1;
+                    if (ch >= 0)
+                    {
+                        keyMask[ch] = (write.Value >> 4) & 0x0F;
+                    }
+
+                    continue;
+                }
+
+                var off = reg & 3;
+                if (off == 3)
+                {
+                    continue;
+                }
+
+                var idx = (port * 3) + off;
+                if (reg is >= 0x30 and <= 0x3E)
+                {
+                    mul[idx][slotToOp[(reg >> 2) & 3]] = write.Value & 0x0F;
+                }
+                else if (reg is >= 0x40 and <= 0x4E)
+                {
+                    tl[idx][slotToOp[(reg >> 2) & 3]] = write.Value & 0x7F;
+                }
+                else if ((reg & 0xFC) == 0xA4)
+                {
+                    latch[idx] = write.Value;
+                }
+                else if ((reg & 0xFC) == 0xA0)
+                {
+                    fnum[idx] = ((latch[idx] & 7) << 8) | write.Value;
+                    block[idx] = (latch[idx] >> 3) & 7;
+                }
+                else if ((reg & 0xFC) == 0xB0)
+                {
+                    alg[idx] = write.Value & 7;
+                }
+                else if ((reg & 0xFC) == 0xB4)
+                {
+                    pan[idx] = write.Value & 0xC0;
+                }
+            }
+
+            VoiceState Fm(int ch)
+            {
+                var carriers = carrierMasks[alg[ch]];
+                var activeCarriers = keyMask[ch] & carriers;
+                if (activeCarriers == 0 || pan[ch] == 0 || fnum[ch] == 0)
+                {
+                    return default;
+                }
+
+                var bestOp = -1;
+                var minTl = 128;
+                for (var op = 0; op < 4; op++)
+                {
+                    if ((activeCarriers & (1 << op)) != 0 && tl[ch][op] < minTl)
+                    {
+                        minTl = tl[ch][op];
+                        bestOp = op;
+                    }
+                }
+
+                if (bestOp < 0 || minTl >= 54)
+                {
+                    return default;
+                }
+
+                var m = mul[ch][bestOp] == 0 ? 0.5 : mul[ch][bestOp];
+                var hz = fnum[ch] * TestVgm.Ym2612Clock / (144.0 * (1 << (21 - block[ch]))) * m;
+                var vol = 15.0 * Math.Pow(10.0, -(minTl * 0.75) / 20.0);
+                return new VoiceState(vol >= 0.25, hz, vol);
+            }
+
+            var noiseRateCode = psgNoiseCtrl & 3;
+            var noiseHz = noiseRateCode == 3
+                ? (psgPeriods[2] > 0 ? TestVgm.PsgClock / (32.0 * psgPeriods[2]) : 0.0)
+                : TestVgm.PsgClock / (512 << noiseRateCode);
+            var noiseVol = psgAtten[3] >= 15 ? 0.0 : 15.0 * Math.Pow(10.0, -psgAtten[3] / 10.0);
+
+            states.Add([Fm(0), Fm(1), Fm(2), new VoiceState(psgAtten[3] < 15 && noiseHz > 0, noiseHz, noiseVol)]);
+        }
+
+        return states;
     }
 }

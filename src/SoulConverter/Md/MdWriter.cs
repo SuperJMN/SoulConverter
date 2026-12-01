@@ -1,0 +1,625 @@
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text.Json.Nodes;
+using SoulConverter.Analysis;
+using SoulConverter.Dmg;
+using SoulConverter.Model;
+using SoulConverter.Sn;
+using SoulConverter.Vgm;
+
+namespace SoulConverter.Md;
+
+/// <summary>
+/// Turns musical state into a Sega Mega Drive VGM log declaring YM2612 (7670454 Hz) and SN76489
+/// (3579545 Hz). Tonal voices play on YM2612 FM channels using patches matched to the source
+/// timbre (12.5%/25%/50% pulse, triangle, wave), preserving TL volume dynamics and L/R stereo
+/// panning; noise plays on the onboard SN76489; and NES DPCM samples are transcoded into a
+/// <c>0x67</c> type <c>0x00</c> PCM bank played natively on YM2612 channel 6 in DAC mode.
+/// </summary>
+internal static class MdWriter
+{
+    private const double FmClock = VgmWriter.Ym2612ClockHz;
+    private const double PsgClock = VgmWriter.SnClockHz;
+    private const int MaxPsgPeriod = 0x3FF;
+    private const double FixedNoiseMaxErrorOctaves = 0.35;
+
+    // Onboard SN76489 fixed noise clock rates (rate 0, 1, 2).
+    private static readonly double[] PsgNoiseRates = [PsgClock / 512.0, PsgClock / 1024.0, PsgClock / 2048.0];
+
+    // Timbre-matched 2-op patches on Algorithm 2: (S1 + (S2->S3)) -> S4, with S2/S3 muted so S1
+    // (with feedback FB) modulates the sole carrier S4.
+    private static readonly FmPatch PatchPulse12_5 = new(Feedback: 5, ModMul: 1, ModTl: 12);
+    private static readonly FmPatch PatchPulse25 = new(Feedback: 2, ModMul: 1, ModTl: 20);
+    private static readonly FmPatch PatchPulse50 = new(Feedback: 0, ModMul: 2, ModTl: 28);
+    private static readonly FmPatch PatchTriangle = new(Feedback: 0, ModMul: 2, ModTl: 44);
+    private static readonly FmPatch PatchWave = new(Feedback: 1, ModMul: 1, ModTl: 32);
+
+    public static ChipWriteResult Write(MusicalTimeline source, ConversionOptions options)
+    {
+        var timeline = source.ToGrid();
+        var frames = timeline.Frames;
+        var events = new List<MdEvent>();
+        var sequence = 0;
+
+        // 1. Transcode source DPCM/PCM samples into YM2612 channel 6 DAC bank if any exist.
+        var (pcmBank, dacEntries, dacHits) = BuildDacBank(timeline);
+        var hasDac = pcmBank.Count > 0 && dacHits > 0;
+        if (hasDac)
+        {
+            // Enable CH6 DAC mode (0x2B = 0x80), center the DAC at silence (0x2A = 0x80), and pan CH6 L+R.
+            events.Add(MdEvent.Ym(0, sequence++, 0, 0x2B, 0x80));
+            events.Add(MdEvent.Ym(0, sequence++, 0, 0x2A, 0x80));
+            events.Add(MdEvent.Ym(0, sequence++, 1, 0xB6, 0xC0));
+            ScheduleDacPlayback(timeline, dacEntries, events, ref sequence);
+        }
+
+        // 2. Map tonal voices onto YM2612 FM channels (0..4 if DAC uses CH6, else 0..5).
+        var maxFmChannels = hasDac ? 5 : 6;
+        var toneCount = Math.Min(maxFmChannels, frames.Count > 0 ? frames.Max(frame => frame.ToneCount) : 3);
+        var fmStates = Enumerable.Range(0, toneCount).Select(_ => new FmChannelState()).ToArray();
+        var fmSounded = false;
+
+        // 3. Map noise onto the onboard SN76489 noise channel (using PSG tone 2 as clock when needed).
+        var noiseSounds = frames.Any(frame => NoiseAudible(frame.Noise));
+        int? lastNoiseControl = null;
+        int? lastNoiseAtten = null;
+        int? lastTone2Period = null;
+        var tone2Muted = false;
+        var noiseSplit = false;
+
+        for (var index = 0; index < frames.Count; index++)
+        {
+            var frame = frames[index];
+            var sample = frame.Sample;
+
+            for (var ch = 0; ch < toneCount; ch++)
+            {
+                var voice = ch < frame.ToneCount ? frame.Tone(ch) : default;
+                fmSounded |= UpdateFmChannel(events, ref sequence, sample, ch, voice, fmStates[ch]);
+            }
+
+            if (noiseSounds)
+            {
+                var noise = frame.Noise;
+                var audible = NoiseAudible(noise);
+                noiseSplit |= audible && noise.PanLeft != noise.PanRight;
+                UpdatePsgNoise(events, ref sequence, sample, noise, audible, ref lastNoiseControl, ref lastNoiseAtten, ref lastTone2Period, ref tone2Muted);
+            }
+        }
+
+        // 4. Emit the VGM stream in strict chronological order, preserving loop point and compact 0x8n DAC waits.
+        events.Sort(static (a, b) =>
+        {
+            var cmp = a.Sample.CompareTo(b.Sample);
+            if (cmp != 0)
+            {
+                return cmp;
+            }
+
+            cmp = a.Priority.CompareTo(b.Priority);
+            return cmp != 0 ? cmp : a.Sequence.CompareTo(b.Sequence);
+        });
+
+        var writer = new VgmWriter(SoundChip.MegaDriveYm2612);
+        if (hasDac)
+        {
+            writer.WritePcmDataBank(CollectionsMarshal.AsSpan(pcmBank));
+        }
+
+        var loopSample = timeline.LoopSample;
+        var totalSamples = Math.Max(timeline.TotalSamples, events.Count > 0 ? events[^1].Sample : 0);
+        var pcmOffset = 0;
+
+        for (var index = 0; index < events.Count; index++)
+        {
+            var ev = events[index];
+            var justMarkedLoop = MarkLoopIfDue(writer, loopSample, ev.Sample);
+            if (justMarkedLoop && hasDac && NextDacEventIsContinuation(events, index))
+            {
+                // Re-sync the PCM bank pointer right after the loop marker when a DAC hit crosses the loop.
+                writer.SeekPcmBank(pcmOffset);
+            }
+
+            if (ev.Sample > writer.Sample)
+            {
+                writer.WaitUntil(ev.Sample);
+            }
+
+            switch (ev.Kind)
+            {
+                case EventKind.Ym2612:
+                    writer.WriteYm2612(ev.Port, ev.Register, ev.Value);
+                    break;
+                case EventKind.Psg:
+                    writer.WritePsg(ev.Value);
+                    break;
+                case EventKind.PcmSeek:
+                    writer.SeekPcmBank(ev.Value);
+                    pcmOffset = ev.Value;
+                    break;
+                case EventKind.DacByte:
+                    var nextSample = index + 1 < events.Count ? events[index + 1].Sample : totalSamples;
+                    if (loopSample is { } loop && !writer.HasLoop && loop > writer.Sample)
+                    {
+                        nextSample = Math.Min(nextSample, loop);
+                    }
+
+                    var wait = Math.Clamp(nextSample - writer.Sample, 0, 15);
+                    writer.WriteDacAndWait(wait);
+                    pcmOffset++;
+                    break;
+            }
+        }
+
+        MarkLoopIfDue(writer, loopSample, totalSamples);
+        var vgm = writer.Finish(totalSamples, timeline.Log.Gd3, $"Converted from {timeline.Source.DisplayName()} by SoulConverter");
+
+        var result = new ChipWriteResult
+        {
+            Vgm = vgm,
+            Silent = !fmSounded && !noiseSounds && !hasDac,
+            RegisterWrites = writer.RegisterWrites,
+        };
+        result.Output["ticks"] = frames.Count;
+        result.Output["loop_tick"] = timeline.LoopFrame;
+
+        if (hasDac)
+        {
+            result.Sections["dac"] = new JsonObject
+            {
+                ["bank_bytes"] = pcmBank.Count,
+                ["samples"] = dacEntries.Count,
+                ["hits"] = dacHits,
+            };
+        }
+
+        if (noiseSplit)
+        {
+            result.Warnings.Add(new ConversionWarning(
+                WarningCodes.Stereo,
+                "noise stereo panning plays as mono on the Mega Drive SN76489"));
+        }
+
+        // Report missing sample ROM if the source triggered DPCM without any sample data.
+        if (!hasDac && frames.Any(frame => frame.Dmc is { Started: true, Sample.Length: > 1 } || frame.Dmc.DirectLevel != 0))
+        {
+            result.Warnings.Add(new ConversionWarning(
+                WarningCodes.DpcmDropped,
+                "DPCM triggers had no sample ROM data to transcode to the YM2612 DAC"));
+        }
+
+        return result;
+    }
+
+    private static bool NextDacEventIsContinuation(List<MdEvent> events, int startIndex)
+    {
+        for (var i = startIndex; i < events.Count; i++)
+        {
+            if (events[i].Kind == EventKind.PcmSeek)
+            {
+                return false;
+            }
+
+            if (events[i].Kind == EventKind.DacByte)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool MarkLoopIfDue(VgmWriter writer, int? loopSample, int nextSample)
+    {
+        if (loopSample is { } loop && !writer.HasLoop && writer.Sample <= loop && loop <= nextSample)
+        {
+            writer.WaitUntil(loop);
+            writer.MarkLoop();
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool UpdateFmChannel(
+        List<MdEvent> events,
+        ref int sequence,
+        int sample,
+        int channel,
+        ToneVoice voice,
+        FmChannelState state)
+    {
+        var port = channel < 3 ? 0 : 1;
+        var chOffset = channel % 3;
+        var keyCode = channel < 3 ? channel : channel + 1;
+        var audible = voice.Playing && voice.FrequencyHz > 0.0 && EffectiveAmplitude(voice) > 0.0;
+
+        if (!audible)
+        {
+            if (state.Active)
+            {
+                events.Add(MdEvent.Ym(sample, sequence++, 0, 0x28, keyCode));
+                SetCarrierTl(events, ref sequence, sample, port, chOffset, state, 127);
+                state.Active = false;
+            }
+
+            return false;
+        }
+
+        var patch = SelectPatch(voice);
+        var (fnum, block) = Ym2612.EncodeFrequency(voice.FrequencyHz, FmClock);
+        var tl = Ym2612.LinearToTotalLevel(EffectiveAmplitude(voice));
+        var pan = (voice.PanLeft ? 0x80 : 0) | (voice.PanRight ? 0x40 : 0);
+        if (pan == 0)
+        {
+            pan = 0xC0;
+        }
+
+        var noteOn = !state.Active || voice.Retriggered;
+        if (noteOn && state.Active)
+        {
+            events.Add(MdEvent.Ym(sample, sequence++, 0, 0x28, keyCode));
+        }
+
+        if (!state.Initialized)
+        {
+            InitFmChannel(events, ref sequence, sample, port, chOffset, patch);
+            state.Initialized = true;
+            state.Patch = patch;
+        }
+        else if (state.Patch != patch)
+        {
+            ApplyPatch(events, ref sequence, sample, port, chOffset, patch);
+            state.Patch = patch;
+        }
+
+        if (state.Pan != pan)
+        {
+            events.Add(MdEvent.Ym(sample, sequence++, port, 0xB4 + chOffset, pan));
+            state.Pan = pan;
+        }
+
+        if (state.FNum != fnum || state.Block != block)
+        {
+            var high = ((block & 0x07) << 3) | ((fnum >> 8) & 0x07);
+            var low = fnum & 0xFF;
+            events.Add(MdEvent.Ym(sample, sequence++, port, 0xA4 + chOffset, high));
+            events.Add(MdEvent.Ym(sample, sequence++, port, 0xA0 + chOffset, low));
+            state.FNum = fnum;
+            state.Block = block;
+        }
+
+        SetCarrierTl(events, ref sequence, sample, port, chOffset, state, tl);
+
+        if (noteOn)
+        {
+            // Key-on S1 (bit 4) and S4 (bit 7): modulator + sole carrier in Algorithm 2.
+            events.Add(MdEvent.Ym(sample, sequence++, 0, 0x28, 0x90 | keyCode));
+        }
+
+        state.Active = true;
+        return true;
+    }
+
+    private static void InitFmChannel(List<MdEvent> events, ref int sequence, int sample, int port, int chOffset, FmPatch patch)
+    {
+        // Mute unused operators S2 (+0x08) and S3 (+0x04), set instant attack/release on active ops S1 (+0x00) and S4 (+0x0C).
+        int[] offsets = [0x00, 0x08, 0x04, 0x0C];
+        for (var op = 0; op < 4; op++)
+        {
+            var regOff = offsets[op] + chOffset;
+            var mul = op == 0 ? patch.ModMul : 1;
+            var tl = op == 0 ? patch.ModTl : 127; // S4 TL set right after; S2/S3 stay muted at 127
+            events.Add(MdEvent.Ym(sample, sequence++, port, 0x30 + regOff, mul & 0x0F));
+            events.Add(MdEvent.Ym(sample, sequence++, port, 0x40 + regOff, tl & 0x7F));
+            events.Add(MdEvent.Ym(sample, sequence++, port, 0x50 + regOff, 0x1F)); // AR = 31 (instant)
+            events.Add(MdEvent.Ym(sample, sequence++, port, 0x60 + regOff, 0x00)); // D1R = 0
+            events.Add(MdEvent.Ym(sample, sequence++, port, 0x70 + regOff, 0x00)); // D2R = 0 (infinite sustain)
+            events.Add(MdEvent.Ym(sample, sequence++, port, 0x80 + regOff, 0x0F)); // SL = 0, RR = 15 (fast release)
+            events.Add(MdEvent.Ym(sample, sequence++, port, 0x90 + regOff, 0x00)); // SSG-EG off
+        }
+
+        // Algorithm 2 + feedback on S1.
+        events.Add(MdEvent.Ym(sample, sequence++, port, 0xB0 + chOffset, ((patch.Feedback & 0x07) << 3) | 0x02));
+    }
+
+    private static void ApplyPatch(List<MdEvent> events, ref int sequence, int sample, int port, int chOffset, FmPatch patch)
+    {
+        events.Add(MdEvent.Ym(sample, sequence++, port, 0x30 + chOffset, patch.ModMul & 0x0F));
+        events.Add(MdEvent.Ym(sample, sequence++, port, 0x40 + chOffset, patch.ModTl & 0x7F));
+        events.Add(MdEvent.Ym(sample, sequence++, port, 0xB0 + chOffset, ((patch.Feedback & 0x07) << 3) | 0x02));
+    }
+
+    private static void SetCarrierTl(List<MdEvent> events, ref int sequence, int sample, int port, int chOffset, FmChannelState state, int tl)
+    {
+        if (state.CarrierTl != tl)
+        {
+            events.Add(MdEvent.Ym(sample, sequence++, port, 0x4C + chOffset, tl & 0x7F));
+            state.CarrierTl = tl;
+        }
+    }
+
+    private static double EffectiveAmplitude(ToneVoice voice)
+    {
+        if (!voice.Playing)
+        {
+            return 0.0;
+        }
+
+        // Balance the NES fixed-level triangle slightly below full-scale pulses, matching how the
+        // 2A03 mixer sits and keeping RMS aligned.
+        if (voice.Timbre == Timbre.Triangle)
+        {
+            return 0.85;
+        }
+
+        return Math.Clamp(voice.LinearLevel, 0.0, 1.0);
+    }
+
+    private static FmPatch SelectPatch(ToneVoice voice) => voice.Timbre switch
+    {
+        Timbre.Triangle => PatchTriangle,
+        Timbre.Wave => PatchWave,
+        Timbre.Square => PatchPulse50,
+        Timbre.Pulse => voice.Duty switch
+        {
+            0 => PatchPulse12_5,
+            1 or 3 => PatchPulse25,
+            _ => PatchPulse50,
+        },
+        _ => PatchPulse50,
+    };
+
+    private static bool NoiseAudible(NoiseVoice noise) => noise.Playing && noise.LinearLevel > 0.0 && noise.ClockRateHz > 0.0;
+
+    private static void UpdatePsgNoise(
+        List<MdEvent> events,
+        ref int sequence,
+        int sample,
+        NoiseVoice noise,
+        bool audible,
+        ref int? lastControl,
+        ref int? lastAtten,
+        ref int? lastTone2Period,
+        ref bool tone2Muted)
+    {
+        if (audible)
+        {
+            var (control, tone2Period) = SelectPsgNoise(noise);
+            if (tone2Period is { } period)
+            {
+                if (!tone2Muted)
+                {
+                    events.Add(MdEvent.Psg(sample, sequence++, 0xDF)); // keep PSG tone 2 muted while it clocks noise
+                    tone2Muted = true;
+                }
+
+                if (lastTone2Period != period)
+                {
+                    events.Add(MdEvent.Psg(sample, sequence++, 0xC0 | (period & 0x0F)));
+                    events.Add(MdEvent.Psg(sample, sequence++, (period >> 4) & 0x3F));
+                    lastTone2Period = period;
+                }
+            }
+
+            if (control != lastControl || noise.Retriggered)
+            {
+                events.Add(MdEvent.Psg(sample, sequence++, 0xE0 | control));
+                lastControl = control;
+            }
+        }
+
+        var atten = !audible
+            ? 15
+            : Math.Clamp((int)Math.Round(-20.0 * Math.Log10(Math.Min(noise.LinearLevel, 1.0)) / 2.0), 0, 14);
+        if (lastAtten != atten)
+        {
+            events.Add(MdEvent.Psg(sample, sequence++, 0xF0 | atten));
+            lastAtten = atten;
+        }
+    }
+
+    // Uses one of the three fixed PSG noise rates when close, or clocks noise from silent PSG tone 2
+    // so wider-range NES/DMG noise frequencies land accurately.
+    private static (int Control, int? Tone2Period) SelectPsgNoise(NoiseVoice noise)
+    {
+        var bestFixed = 0;
+        var bestError = double.PositiveInfinity;
+        for (var candidate = 0; candidate < PsgNoiseRates.Length; candidate++)
+        {
+            var error = Math.Abs(Math.Log2(noise.ClockRateHz / PsgNoiseRates[candidate]));
+            if (error < bestError)
+            {
+                bestError = error;
+                bestFixed = candidate;
+            }
+        }
+
+        var modeBit = noise.Short ? 0x00 : 0x04;
+        if (bestError <= FixedNoiseMaxErrorOctaves)
+        {
+            return (modeBit | bestFixed, null);
+        }
+
+        var period = (int)Math.Clamp(Math.Round(PsgClock / (32.0 * noise.ClockRateHz)), 1, MaxPsgPeriod);
+        return (modeBit | 0x03, period);
+    }
+
+    private static (List<byte> Bank, Dictionary<SampleRef, DacBankEntry> Entries, int Hits) BuildDacBank(MusicalTimeline timeline)
+    {
+        var bank = new List<byte>();
+        var entries = new Dictionary<SampleRef, DacBankEntry>();
+        var rom = timeline.Log.DpcmRom;
+        var preDecoded = timeline.PcmSamples;
+        var hits = 0;
+
+        if (rom.Count == 0 && (preDecoded is null || preDecoded.Count == 0))
+        {
+            return (bank, entries, 0);
+        }
+
+        foreach (var frame in timeline.Frames)
+        {
+            if (frame.Dmc is not { Started: true, Sample: { } sampleRef })
+            {
+                continue;
+            }
+
+            hits++;
+            if (entries.ContainsKey(sampleRef))
+            {
+                continue;
+            }
+
+            var decoded = preDecoded is not null && preDecoded.TryGetValue(sampleRef, out var existing)
+                ? existing
+                : Dpcm.Decode(rom, sampleRef);
+            if (decoded.Waveform.Length == 0)
+            {
+                continue;
+            }
+
+            // Pick an integer VGM sample step in [4..15] (~11025..2940 Hz) so each DAC write + wait
+            // fits in a single compact 0x8n command byte with zero timing jitter.
+            var targetRate = Math.Clamp(decoded.RateHz, 2940.0, 11025.0);
+            var step = Math.Clamp((int)Math.Round(VgmLog.SampleRate / targetRate), 4, 15);
+            var dacRate = VgmLog.SampleRate / (double)step;
+            var length = Math.Max(1, (int)Math.Round(decoded.DurationSeconds * dacRate));
+            var offset = bank.Count;
+
+            var positions = Dsp.Linspace(0, decoded.Waveform.Length - 1, length);
+            for (var i = 0; i < length; i++)
+            {
+                var sampleVal = Dsp.Interpolate(decoded.Waveform, positions[i]);
+                bank.Add((byte)Math.Clamp((int)Math.Round((sampleVal * 127.0) + 128.0), 0, 255));
+            }
+
+            // Neutral center byte so the DAC returns to silence (0x80) at the end of a non-looping hit.
+            bank.Add(0x80);
+            entries[sampleRef] = new DacBankEntry(offset, length, step);
+        }
+
+        return (bank, entries, hits);
+    }
+
+    private static void ScheduleDacPlayback(
+        MusicalTimeline timeline,
+        Dictionary<SampleRef, DacBankEntry> entries,
+        List<MdEvent> events,
+        ref int sequence)
+    {
+        var frames = timeline.Frames;
+        var starts = new List<(int FrameIndex, int Sample, SampleRef Ref, bool Looping)>();
+        for (var index = 0; index < frames.Count; index++)
+        {
+            if (frames[index].Dmc is { Started: true, Sample: { } sampleRef } && entries.ContainsKey(sampleRef))
+            {
+                starts.Add((index, frames[index].Sample, sampleRef, frames[index].Dmc.Looping));
+            }
+        }
+
+        for (var i = 0; i < starts.Count; i++)
+        {
+            var (frameIndex, startSample, sampleRef, looping) = starts[i];
+            var entry = entries[sampleRef];
+            var nextStartSample = i + 1 < starts.Count ? starts[i + 1].Sample : timeline.TotalSamples;
+
+            // Stop early if the source explicitly silenced the sample channel before the next trigger.
+            var endSample = nextStartSample;
+            var silencedEarly = false;
+            var nextFrameLimit = i + 1 < starts.Count ? starts[i + 1].FrameIndex : frames.Count;
+            for (var f = frameIndex + 1; f < nextFrameLimit; f++)
+            {
+                if (!frames[f].Dmc.Playing)
+                {
+                    if (frames[f].Sample < endSample)
+                    {
+                        endSample = frames[f].Sample;
+                        silencedEarly = true;
+                    }
+
+                    break;
+                }
+            }
+
+            if (endSample <= startSample)
+            {
+                continue;
+            }
+
+            events.Add(MdEvent.Seek(startSample, sequence++, entry.Offset));
+            var t = startSample;
+            var pos = 0;
+            var centered = false;
+            while (t < endSample)
+            {
+                events.Add(MdEvent.Dac(t, sequence++));
+                pos++;
+                t += entry.Step;
+                if (pos >= entry.Length)
+                {
+                    if (looping && t < endSample)
+                    {
+                        events.Add(MdEvent.Seek(t, sequence++, entry.Offset));
+                        pos = 0;
+                    }
+                    else
+                    {
+                        // Play the trailing neutral 0x80 byte to return the DAC to center.
+                        if (t < endSample)
+                        {
+                            events.Add(MdEvent.Dac(t, sequence++));
+                            centered = true;
+                        }
+
+                        break;
+                    }
+                }
+            }
+
+            // If truncated early by a channel mute (not another sample starting immediately), reset DAC to center.
+            if (silencedEarly && !centered)
+            {
+                events.Add(MdEvent.Ym(endSample, sequence++, 0, 0x2A, 0x80));
+            }
+        }
+    }
+
+    private readonly record struct FmPatch(int Feedback, int ModMul, int ModTl);
+
+    private sealed class FmChannelState
+    {
+        public bool Initialized;
+        public bool Active;
+        public FmPatch Patch;
+        public int FNum = -1;
+        public int Block = -1;
+        public int CarrierTl = -1;
+        public int Pan = -1;
+    }
+
+    private sealed record DacBankEntry(int Offset, int Length, int Step);
+
+    private enum EventKind
+    {
+        Ym2612,
+        Psg,
+        PcmSeek,
+        DacByte,
+    }
+
+    private readonly record struct MdEvent(int Sample, int Priority, int Sequence, EventKind Kind, int Port, int Register, int Value)
+    {
+        public static MdEvent Ym(int sample, int sequence, int port, int register, int value) =>
+            new(sample, 0, sequence, EventKind.Ym2612, port, register, value);
+
+        public static MdEvent Psg(int sample, int sequence, int value) =>
+            new(sample, 1, sequence, EventKind.Psg, 0, 0, value);
+
+        public static MdEvent Seek(int sample, int sequence, int offset) =>
+            new(sample, 2, sequence, EventKind.PcmSeek, 0, 0, offset);
+
+        public static MdEvent Dac(int sample, int sequence) =>
+            new(sample, 3, sequence, EventKind.DacByte, 0, 0, 0);
+    }
+}

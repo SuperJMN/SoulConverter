@@ -17,15 +17,16 @@ public static class CommandLine
 
     private const string Usage =
         """
-        usage: soulconverter convert INPUT [-o OUT] [--to auto|nes|gb|sms] [--tick-hz N]
+        usage: soulconverter convert INPUT [-o OUT] [--to auto|nes|gb|sms|md] [--tick-hz N]
                                      [--volume-mode retrigger|envelope] [--no-transpose]
                                      [--dpcm off|safe|balanced|full] [--variants]
                                      [--dpcm-role ADDR=ROLE]... [--dpcm-dump DIR]
                                      [--report DIR] [--wav] [--spectrogram] [--quiet]
                soulconverter demo [-o OUT] [--song four-channel|drum-kit|sampled-bass]
 
-        Converts VGM/VGZ logs between the NES 2A03 (nes), the Game Boy DMG (gb) and the
-        SN76489 of the Master System and Game Gear (sms). INPUT is a file or a directory.
+        Converts VGM/VGZ logs between the NES 2A03 (nes), the Game Boy DMG (gb), the
+        SN76489 of the Master System and Game Gear (sms) and the Sega Mega Drive
+        YM2612 + SN76489 (md). INPUT is a file or a directory.
         """;
 
     /// <summary>Runs the command; returns 0 on success, 2 when some files of a batch failed, 1 when all did.</summary>
@@ -134,7 +135,8 @@ public static class CommandLine
         {
             SoundChip.Nes2A03 => SoundChip.GameBoyDmg,
             SoundChip.GameBoyDmg => SoundChip.Nes2A03,
-            _ => throw new ArgumentException("an SN76489 log has two possible targets; say which with --to nes or --to gb"),
+            SoundChip.Sn76489 => throw new ArgumentException("an SN76489 log has multiple possible targets; say which with --to nes, --to gb or --to md"),
+            _ => throw new ArgumentException("a Mega Drive log has multiple possible targets; say which with --to nes, --to gb or --to sms"),
         };
         var destination = OutputPath(source, arguments.Out, batch, target);
         var options = new ConversionOptions
@@ -238,6 +240,7 @@ public static class CommandLine
     {
         SoundChip.Nes2A03 => "nes",
         SoundChip.GameBoyDmg => "gb",
+        SoundChip.MegaDriveYm2612 => "md",
         _ => "sms",
     };
 
@@ -268,7 +271,7 @@ public static class CommandLine
     private static string SidecarStem(string destination)
     {
         var name = Path.GetFileName(destination);
-        foreach (var chip in new[] { "gb", "nes", "sms" })
+        foreach (var chip in new[] { "gb", "nes", "sms", "md" })
         {
             foreach (var extension in SourceExtensions)
             {
@@ -333,7 +336,8 @@ public static class CommandLine
                             "nes" => SoundChip.Nes2A03,
                             "gb" => SoundChip.GameBoyDmg,
                             "sms" or "gg" => SoundChip.Sn76489,
-                            var other => throw new ArgumentException($"--to expects auto, nes, gb or sms, got '{other}'"),
+                            "md" or "genesis" or "ym2612" => SoundChip.MegaDriveYm2612,
+                            var other => throw new ArgumentException($"--to expects auto, nes, gb, sms or md, got '{other}'"),
                         };
                         break;
                     case "--tick-hz":

@@ -10,10 +10,16 @@ public sealed class AnalysisTests
     {
         { SoundChip.Nes2A03, SoundChip.GameBoyDmg },
         { SoundChip.Nes2A03, SoundChip.Sn76489 },
+        { SoundChip.Nes2A03, SoundChip.MegaDriveYm2612 },
         { SoundChip.GameBoyDmg, SoundChip.Nes2A03 },
         { SoundChip.GameBoyDmg, SoundChip.Sn76489 },
+        { SoundChip.GameBoyDmg, SoundChip.MegaDriveYm2612 },
         { SoundChip.Sn76489, SoundChip.Nes2A03 },
         { SoundChip.Sn76489, SoundChip.GameBoyDmg },
+        { SoundChip.Sn76489, SoundChip.MegaDriveYm2612 },
+        { SoundChip.MegaDriveYm2612, SoundChip.Nes2A03 },
+        { SoundChip.MegaDriveYm2612, SoundChip.GameBoyDmg },
+        { SoundChip.MegaDriveYm2612, SoundChip.Sn76489 },
     };
 
     [Fact]

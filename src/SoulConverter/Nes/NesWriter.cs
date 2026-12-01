@@ -20,8 +20,10 @@ internal static class NesWriter
     private const double TriangleLoudnessWeight = 1.5;
     private const double TriangleVariationWeight = 1.0;
 
-    public static ChipWriteResult Write(MusicalTimeline timeline, ConversionOptions options)
+    public static ChipWriteResult Write(MusicalTimeline source, ConversionOptions options)
     {
+        var reduction = PolyphonyReducer.Reduce(source, maxTones: 3);
+        var timeline = reduction.Timeline;
         var (toneMapping, volumeGain) = PlanAssignment(timeline);
         var writes = new List<RegisterWrite>();
         var stats = new Stats();
@@ -90,9 +92,12 @@ internal static class NesWriter
             noiseCents[index.ToString(CultureInfo.InvariantCulture)] = Math.Round(cents, 1);
         }
 
-        string[] toneNames = timeline.Source == SoundChip.GameBoyDmg
-            ? ["DMG CH1", "DMG CH2", "DMG CH3"]
-            : ["tone 0", "tone 1", "tone 2"];
+        string[] toneNames = timeline.Source switch
+        {
+            SoundChip.GameBoyDmg => ["DMG CH1", "DMG CH2", "DMG CH3"],
+            SoundChip.MegaDriveYm2612 => ["MD voice 1", "MD voice 2", "MD voice 3"],
+            _ => ["tone 0", "tone 1", "tone 2"],
+        };
         var noiseName = timeline.Source == SoundChip.GameBoyDmg ? "DMG CH4" : "noise";
         result.Sections["mapping"] = new JsonObject
         {
@@ -108,15 +113,32 @@ internal static class NesWriter
             ["noise_error_cents"] = noiseCents,
         };
 
+        if (reduction.Stats is { } polyStats)
+        {
+            result.Sections["polyphony"] = polyStats.ToJson();
+            if (polyStats.ToWarning(SoundChip.Nes2A03) is { } polyWarning)
+            {
+                result.Warnings.Add(polyWarning);
+            }
+        }
+
         var triangleSource = toneMapping[2];
         if (timeline.Frames.Any(frame => frame.Tone(triangleSource).Playing))
         {
-            result.Warnings.Add(timeline.Source == SoundChip.GameBoyDmg
-                ? new ConversionWarning(WarningCodes.Timbre, "The Game Boy wave table has no NES equivalent; it plays with the fixed 2A03 triangle waveform, at one volume.")
-                : new ConversionWarning(WarningCodes.Timbre, $"SN76489 tone {triangleSource} plays on the 2A03 triangle, which has its own waveform and no volume control."));
+            result.Warnings.Add(timeline.Source switch
+            {
+                SoundChip.GameBoyDmg => new ConversionWarning(WarningCodes.Timbre, "The Game Boy wave table has no NES equivalent; it plays with the fixed 2A03 triangle waveform, at one volume."),
+                SoundChip.MegaDriveYm2612 => new ConversionWarning(WarningCodes.Timbre, "Mega Drive FM timbres play with 2A03 pulses and the fixed-volume triangle."),
+                _ => new ConversionWarning(WarningCodes.Timbre, $"SN76489 tone {triangleSource} plays on the 2A03 triangle, which has its own waveform and no volume control."),
+            });
         }
 
-        if (timeline.Source == SoundChip.Sn76489 && timeline.Frames.Any(frame => frame.Noise is { Playing: true, Short: true }))
+        if (timeline.Source == SoundChip.MegaDriveYm2612 && timeline.Frames.Any(frame => frame.Dmc is { Started: true, Sample: not null }))
+        {
+            result.Warnings.Add(new ConversionWarning(WarningCodes.DpcmDropped, "YM2612 DAC samples are dropped when targeting the NES 2A03."));
+        }
+
+        if (timeline.Source is SoundChip.Sn76489 or SoundChip.MegaDriveYm2612 && timeline.Frames.Any(frame => frame.Noise is { Playing: true, Short: true }))
         {
             result.Warnings.Add(new ConversionWarning(WarningCodes.PeriodicNoise, "The PSG's periodic noise plays as the 2A03's short-mode noise, at a different pitch."));
         }

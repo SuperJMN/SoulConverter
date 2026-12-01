@@ -124,10 +124,10 @@ Desde el repositorio, sin instalar nada: `dotnet run --project src/SoulConverter
 | `--report DIR` | escribe un JSON por fichero con todas las métricas. |
 | `--wav` | escribe el render del origen y el del destino para comparar de oído. |
 | `--spectrogram` | escribe un PNG con los dos espectrogramas apilados. |
-| `--dpcm off\|safe\|balanced\|full` | qué hace el Game Boy con el canal de muestras de la NES. Por defecto `off`. |
-| `--variants` | genera un fichero por estrategia (`tema.off.gb.vgm`, `tema.safe.gb.vgm`, …) y una tabla comparativa. Respeta la extensión que pidas: con `-o tema.vgz` salen cuatro `.vgz`. |
+| `--dpcm off\|safe\|balanced\|full` | qué hacen el Game Boy (`gb`) y el SN76489 (`sms`) con las muestras de origen (DPCM de NES o DAC de Mega Drive). Por defecto `off`. |
+| `--variants` | genera un fichero por estrategia (`tema.off.gb.vgm`, `tema.safe.sms.vgm`, …) y una tabla comparativa para destinos `gb` y `sms`. Respeta la extensión que pidas: con `-o tema.vgz` salen cuatro `.vgz`. |
 | `--dpcm-role ADDR=ROL` | corrige a mano la clasificación de una muestra, p. ej. `--dpcm-role 0xEA80=kick`. Repetible. |
-| `--dpcm-dump DIR` | escribe un WAV por muestra decodificada para comprobar la clasificación de oído. |
+| `--dpcm-dump DIR` | escribe un WAV por muestra decodificada para comprobar la clasificación de oído (en logs de NES y Mega Drive). |
 | `--quiet` | solo imprime errores. |
 | `demo --song four-channel\|drum-kit\|sampled-bass` | cuál de los tres temas sintéticos escribir. |
 
@@ -148,7 +148,7 @@ Las voces se emparejan por posición en los tres chips:
 | tono 3 | Triangle (`$4008-$400B`) | CH3 wave (`$FF1A-$FF1E` + wave RAM) | tono 2 | FM 3 (triángulo/onda cálida) |
 | tonos extra | reducidos a 3 voces | reducidos a 3 voces | reducidos a 3 voces | FM 4-6 + PSG 0-2 |
 | ruido | Noise (`$400C-$400F`) | CH4 noise (`$FF20-$FF23`) | ruido | SN76489 integrado (ruido) |
-| muestras | DMC / DPCM (`$4010-$4013`) | no hay: se re-sintetizan (ver abajo) | no hay: se descartan | FM 6 en modo DAC (`0x2B` + banco `0x67`) |
+| muestras | DMC / DPCM (`$4010-$4013`, transcodifica DAC de Mega Drive) | no hay: se re-sintetizan con `--dpcm` (ver abajo) | no hay: se re-sintetizan con `--dpcm` (ver abajo) | FM 6 en modo DAC (`0x2B` + banco `0x67`) |
 
 El sweep, las envolventes, el length counter y el linear counter del origen se
 resuelven al reproducirlo; al destino le llega ya el resultado, como cambios de
@@ -172,10 +172,21 @@ volumen que produjo. Desde Game Boy el canal wave va al triángulo; desde el
 SN76489 los tres tonos son idénticos, así que si solo suenan uno o dos van todos
 a los pulsos y, si suenan los tres, al triángulo va la voz más grave, fuerte y
 estable mientras los pulsos y el ruido se escalan para igualar el nivel fijo del
-triángulo sin apenas recortar su envolvente. Los pulsos se escriben con el sweep en
-modo resta (`$4001 = $08`), porque en modo suma la unidad de sweep silencia todo
-pulso por debajo de 109 Hz; y un triángulo que vuelve de un silencio recarga
-`$400B`, porque sus contadores se agotaron mientras callaba.
+triángulo sin apenas recortar su envolvente. Desde Mega Drive el escalado de
+ganancia frente al triángulo fijo también compensa la diferencia de nivel entre
+el bajo y los pulsos/ruido. Los pulsos se escriben con el sweep en modo resta
+(`$4001 = $08`), porque en modo suma la unidad de sweep silencia todo pulso por
+debajo de 109 Hz; y un triángulo que vuelve de un silencio recarga `$400B`,
+porque sus contadores se agotaron mientras callaba.
+
+Cuando el origen trae muestras PCM (como la batería DAC del canal 6 del YM2612
+en Mega Drive), el escritor las **transcodifica de forma nativa a DPCM de 1 bit**
+del 2A03: filtra primero silencios y rampas (`artifact`), elige la frecuencia
+más cercana de la tabla DMC, remuestrea y codifica en modulación delta centrada
+en `$4011 = 64`, deduplica muestras idénticas y las empaqueta alineadas a 64
+bytes en `$C000-$FFFF` mediante bloques `0x67` tipo `0xC2`, disparándolas con
+`$4010-$4013` y el bit 4 de `$4015`. Si alguna muestra excede la ventana de
+16 KB del DMC se omite con un aviso en lugar de fallar.
 
 ### Hacia el SN76489
 
@@ -186,7 +197,11 @@ y el canal wave a su nivel de salida. El ruido toma la más cercana de las tres
 frecuencias fijas del PSG; el modo corto de la NES y el LFSR de 7 bits del Game
 Boy pasan a ruido periódico. **Solo se escriben los canales que suenan alguna
 vez**, de modo que un efecto de sonido convertido ocupa esos canales y no los que
-su log solo prepara o silencia.
+su log solo prepara o silencia. Con `--dpcm safe|balanced|full` también
+re-sintetiza la percusión (y muestras melódicas en `balanced`/`full`) de origen
+NES DPCM o Mega Drive DAC sobre el canal de ruido y, si la estrategia lo permite,
+tomando prestado un canal tonal libre (con barrido descendente de cuadrada para
+bombos) y restaurando siempre su periodo y atenuación al devolverlo.
 
 ### Hacia la Mega Drive
 
@@ -207,8 +222,9 @@ El lector reproduce los 6 canales FM (incluyendo el modo especial del canal 3),
 los 8 algoritmos, las envolventes ADSR por operador, el brillo de los moduladores
 (que orienta la elección de ciclo de trabajo en destinos de pulso), el modo DAC
 del canal 6 (tanto `0x67`/`0xE0`/`0x80-0x8F` como los comandos de stream DAC
-`0x90-0x95`, que entran en el clasificador de percusión para Game Boy; los
-bloques PCM comprimidos `0x67` de tipo `0x40-0x7F` se omiten) y las escrituras
+`0x90-0x95`, que se transcodifican a DPCM en la NES y entran en el clasificador
+de percusión para Game Boy y SN76489; los bloques PCM comprimidos `0x67` de tipo
+`0x40-0x7F` se omiten) y las escrituras
 del SN76489 compañero. Cuando el tema supera las 3 voces tonales de un destino de
 8 bits, el reductor de polifonía colapsa primero las pistas de *chorus* desafinado
 y los ecos con retardo, asigna roles (bajo al triángulo/onda, melodía al pulso 1
@@ -478,12 +494,14 @@ una grabación: una cuadrada tiene más armónicos que la muestra que sustituye.
 
 Cada pérdida llega como un aviso en `ConversionResult.Warnings`, una vez.
 
-- **DPCM.** Ni el Game Boy ni el SN76489 tienen canal de muestras. En el SN76489
-  se descarta. En el Game Boy, con `--dpcm off` (por defecto) el tema se queda sin
-  percusión de muestras; con cualquier otra estrategia se reconstruye con los
-  generadores del DMG, que se parece pero no es lo mismo: se recupera el ritmo y
-  el ataque, no el timbre exacto de la grabación. Un efecto hecho solo de DPCM
-  deja el destino mudo: `IsSilent` lo dice.
+- **DPCM / DAC.** Ni el Game Boy ni el SN76489 tienen canal de muestras. Con
+  `--dpcm off` (por defecto) el tema se queda sin percusión de muestras; con
+  `safe`, `balanced` o `full` se reconstruye en ambos destinos con los
+  generadores del chip (ruido y, opcionalmente, canales tonales prestados), que
+  recupera el ritmo y el ataque, no el timbre exacto de la grabación. Un efecto
+  hecho solo de muestras deja el destino mudo con `--dpcm off`: `IsSilent` lo
+  dice. En NES 2A03 el DAC de Mega Drive se transcodifica de forma nativa a DPCM
+  de 1 bit dentro del límite de 16 KB del DMC.
 - **Los graves.** El canal wave del Game Boy no baja de 32 Hz, sus cuadradas de
   64 Hz y los tonos del SN76489 de 109 Hz. Las notas por debajo se suben octavas
   enteras (y se avisa), o se recortan con `--no-transpose`.

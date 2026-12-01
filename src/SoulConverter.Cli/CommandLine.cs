@@ -27,6 +27,8 @@ public static class CommandLine
         Converts VGM/VGZ logs between the NES 2A03 (nes), the Game Boy DMG (gb), the
         SN76489 of the Master System and Game Gear (sms) and the Sega Mega Drive
         YM2612 + SN76489 (md). INPUT is a file or a directory.
+        --dpcm / --variants re-synthesise NES DPCM and Mega Drive DAC percussion on gb
+        and sms targets; Mega Drive DAC transcodes natively to 1-bit DPCM on nes.
         """;
 
     /// <summary>Runs the command; returns 0 on success, 2 when some files of a batch failed, 1 when all did.</summary>
@@ -150,14 +152,16 @@ public static class CommandLine
             SourceName = Path.GetFullPath(source),
         };
 
-        var variants = arguments.Variants && sourceChip == SoundChip.Nes2A03 && target == SoundChip.GameBoyDmg;
+        var variants = arguments.Variants
+            && sourceChip is SoundChip.Nes2A03 or SoundChip.MegaDriveYm2612
+            && target is SoundChip.GameBoyDmg or SoundChip.Sn76489;
         var results = variants
             ? [.. Enum.GetValues<DpcmStrategy>().Select(strategy => VgmConverter.Convert(bytes, target, options with { Dpcm = strategy }))]
             : new List<ConversionResult> { VgmConverter.Convert(bytes, target, options) };
 
         foreach (var result in results)
         {
-            var path = variants ? VariantPath(destination, result.Dpcm) : destination;
+            var path = variants ? VariantPath(destination, target, result.Dpcm) : destination;
             Emit(result, path, arguments, output);
         }
 
@@ -258,12 +262,13 @@ public static class CommandLine
         return batch || Directory.Exists(@out) ? Path.Combine(@out, name) : @out;
     }
 
-    private static string VariantPath(string destination, DpcmStrategy strategy)
+    private static string VariantPath(string destination, SoundChip target, DpcmStrategy strategy)
     {
         var name = Path.GetFileName(destination);
+        var chipExtension = $".{Suffix(target)}.vgm";
         var extension = name.EndsWith(".vgz", StringComparison.OrdinalIgnoreCase) ? ".vgz"
-            : name.EndsWith(".gb.vgm", StringComparison.OrdinalIgnoreCase) ? ".gb.vgm"
-            : Path.GetExtension(name) is { Length: > 0 } given ? given.ToLowerInvariant() : ".gb.vgm";
+            : name.EndsWith(chipExtension, StringComparison.OrdinalIgnoreCase) ? chipExtension
+            : Path.GetExtension(name) is { Length: > 0 } given ? given.ToLowerInvariant() : chipExtension;
         return Path.Combine(Path.GetDirectoryName(Path.GetFullPath(destination))!, $"{SidecarStem(destination)}.{strategy.ToString().ToLowerInvariant()}{extension}");
     }
 

@@ -165,6 +165,121 @@ public static class TestVgm
         return [.. bank];
     }
 
+    /// <summary>Extracts NES APU RAM write blocks (<c>0x67</c> type <c>0xC2</c>) as (address, payload) pairs.</summary>
+    public static List<(int Address, byte[] Payload)> NesDmcBlocks(byte[] vgm)
+    {
+        var offset = (int)BinaryPrimitives.ReadUInt32LittleEndian(vgm.AsSpan(0x34)) + 0x34;
+        var blocks = new List<(int, byte[])>();
+        while (offset < vgm.Length)
+        {
+            var command = vgm[offset];
+            if (command == 0x66)
+            {
+                break;
+            }
+
+            if (command == 0x67)
+            {
+                var blockType = vgm[offset + 2];
+                var size = (int)BinaryPrimitives.ReadUInt32LittleEndian(vgm.AsSpan(offset + 3));
+                if (blockType == 0xC2 && size >= 2)
+                {
+                    var address = BinaryPrimitives.ReadUInt16LittleEndian(vgm.AsSpan(offset + 7));
+                    var payload = vgm.AsSpan(offset + 9, size - 2).ToArray();
+                    blocks.Add((address, payload));
+                }
+
+                offset += 7 + size;
+                continue;
+            }
+
+            offset += command switch
+            {
+                0xB3 or 0xB4 or 0x52 or 0x53 or 0x61 => 3,
+                0x50 or 0x4F => 2,
+                0xE0 => 5,
+                _ => 1,
+            };
+        }
+
+        return blocks;
+    }
+
+    /// <summary>
+    /// Independent 2A03 1-bit DPCM decoder for test verification: decodes <paramref name="payload"/>
+    /// LSB-first starting from centered level 64 (±2 steps clamped to 0..127), normalized to [-1, 1].
+    /// </summary>
+    public static double[] DecodeNesDmc(byte[] payload)
+    {
+        var output = new double[payload.Length * 8];
+        var level = 64;
+        var cursor = 0;
+        foreach (var value in payload)
+        {
+            for (var bit = 0; bit < 8; bit++)
+            {
+                if ((value & (1 << bit)) != 0)
+                {
+                    if (level <= 125)
+                    {
+                        level += 2;
+                    }
+                }
+                else if (level >= 2)
+                {
+                    level -= 2;
+                }
+
+                output[cursor++] = (level - 64) / 64.0;
+            }
+        }
+
+        return output;
+    }
+
+    /// <summary>Synthetic 8-bit unsigned PCM kick drum (downward-swept sine with exponential decay).</summary>
+    public static byte[] SyntheticKickPcm(double rateHz, int length)
+    {
+        var pcm = new byte[length];
+        var phase = 0.0;
+        for (var i = 0; i < length; i++)
+        {
+            var t = i / rateHz;
+            var freq = 55.0 + (140.0 * Math.Exp(-t / 0.02));
+            phase += 2.0 * Math.PI * freq / rateHz;
+            var env = Math.Exp(-t / 0.045);
+            pcm[i] = (byte)Math.Clamp((int)Math.Round((Math.Sin(phase) * env * 120.0) + 128.0), 0, 255);
+        }
+
+        return pcm;
+    }
+
+    /// <summary>Synthetic 8-bit unsigned PCM snare drum (decaying broadband noise).</summary>
+    public static byte[] SyntheticSnarePcm(int seed, int length, double decayDivisor = 120.0)
+    {
+        var rng = new Random(seed);
+        var pcm = new byte[length];
+        for (var i = 0; i < length; i++)
+        {
+            var val = ((rng.NextDouble() * 2.0) - 1.0) * Math.Exp(-i / decayDivisor);
+            pcm[i] = (byte)Math.Clamp((int)Math.Round((val * 120.0) + 128.0), 0, 255);
+        }
+
+        return pcm;
+    }
+
+    /// <summary>Appends a Mega Drive <c>0xE0</c> seek and <paramref name="count"/> <c>0x8n</c> DAC commands.</summary>
+    public static void AppendMdDacPlay(List<byte> target, int offset, int count, int waitSamples)
+    {
+        target.Add(0xE0);
+        target.AddRange(BitConverter.GetBytes((uint)offset));
+        var command = (byte)(0x80 | waitSamples);
+        for (var i = 0; i < count; i++)
+        {
+            target.Add(command);
+        }
+    }
+
     /// <summary>The command bytes a log uses.</summary>
     public static SortedSet<int> Commands(byte[] vgm)
     {

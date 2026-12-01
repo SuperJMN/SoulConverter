@@ -117,6 +117,13 @@ public static class ReportText
             lines.Add($"YM2612 DAC: {Int(dac["samples"])} sample(s), {Int(dac["bank_bytes"])} PCM bank bytes, {Int(dac["hits"])} hit(s) transcoded");
         }
 
+        if (report["dmc"] is JsonObject dmc && (Int(dmc["hits"]) > 0 || Int(dmc["dropped_overflow"]) > 0))
+        {
+            lines.Add(string.Empty);
+            var overflow = Int(dmc["dropped_overflow"]) > 0 ? $", {Int(dmc["dropped_overflow"])} dropped (16 KB limit)" : string.Empty;
+            lines.Add($"NES DMC: {Int(dmc["samples"])} sample(s), {Int(dmc["rom_bytes"])} ROM bytes, {Int(dmc["hits"])} hit(s) transcoded{overflow}");
+        }
+
         var warnings = report["warnings"]!.AsArray();
         if (warnings.Count != 0)
         {

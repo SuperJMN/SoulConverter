@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+using System.Text.Json.Nodes;
 using SoulConverter.Tests.Support;
 
 namespace SoulConverter.Tests;
@@ -230,5 +232,186 @@ public sealed class Sn76489TargetTests
         Assert.Equal(2 * TestVgm.FrameSamples, TestVgm.LoopSample(result.Vgm));
     }
 
-    private static ConversionResult ToPsg(byte[] source) => VgmConverter.Convert(source, SoundChip.Sn76489);
+    [Fact]
+    public void Nes_dpcm_drums_stay_dropped_with_off_and_play_on_noise_only_with_safe()
+    {
+        var off = ToPsg(DemoSongs.DrumKit());
+        var safe = ToPsg(DemoSongs.DrumKit(), new ConversionOptions { Dpcm = DpcmStrategy.Safe });
+
+        Assert.Contains(off.Warnings, warning => warning.Code == WarningCodes.DpcmDropped);
+        Assert.Equal(0, Dpcm(off)["placed"]!.GetValue<int>());
+        Assert.Equal(16, Dpcm(off)["hits"]!.GetValue<int>());
+        Assert.DoesNotContain(3, Psg.ChannelsWritten(off.Vgm));
+
+        Assert.DoesNotContain(safe.Warnings, warning => warning.Code == WarningCodes.DpcmDropped);
+        Assert.Equal(16, Dpcm(safe)["placed"]!.GetValue<int>());
+        Assert.Equal(["noise"], Dpcm(safe)["per_host"]!.AsObject().Select(entry => entry.Key));
+
+        var offStates = Psg.States(off.Vgm);
+        var safeStates = Psg.States(safe.Vgm);
+        Assert.True(safeStates[1][7] < 15, "first kick sounds on PSG noise");
+        Assert.Equal(15, safeStates[8][7]); // noise silences cleanly between hits
+        Assert.Equal(offStates.Select(s => (s[0], s[1], s[2], s[3], s[4], s[5])), safeStates.Select(s => (s[0], s[1], s[2], s[3], s[4], s[5])));
+    }
+
+    [Fact]
+    public void Nes_dpcm_percussion_on_psg_improves_envelope_correlation_and_onset_recall()
+    {
+        var off = ToPsg(DemoSongs.DrumKit(), new ConversionOptions { Analyze = true, Dpcm = DpcmStrategy.Off });
+        var safe = ToPsg(DemoSongs.DrumKit(), new ConversionOptions { Analyze = true, Dpcm = DpcmStrategy.Safe });
+        var balanced = ToPsg(DemoSongs.DrumKit(), new ConversionOptions { Analyze = true, Dpcm = DpcmStrategy.Balanced });
+        var full = ToPsg(DemoSongs.DrumKit(), new ConversionOptions { Analyze = true, Dpcm = DpcmStrategy.Full });
+
+        var placed = new[] { off, safe, balanced, full }.Select(r => Dpcm(r)["placed"]!.GetValue<int>()).ToArray();
+        Assert.Equal(0, placed[0]);
+        Assert.Equal(placed.Order(), placed);
+
+        var offEnv = off.Report["metrics"]!["envelope_correlation"]!.GetValue<double>();
+        var balancedEnv = balanced.Report["metrics"]!["envelope_correlation"]!.GetValue<double>();
+        var offRecall = off.Report["metrics"]!["onsets"]!["recall"]!.GetValue<double>();
+        var balancedRecall = balanced.Report["metrics"]!["onsets"]!["recall"]!.GetValue<double>();
+        Assert.True(balancedEnv > offEnv, $"balanced envelope {balancedEnv:0.000} should exceed off {offEnv:0.000}");
+        Assert.True(balancedRecall > offRecall, $"balanced onset recall {balancedRecall:0.000} should exceed off {offRecall:0.000}");
+    }
+
+    [Fact]
+    public void Borrowed_psg_tone_sweeps_a_kick_and_restores_the_interrupted_melody_cleanly()
+    {
+        // First: tone 0 plays a loud 440 Hz melody (vol 12) while tone 1 is idle, so balanced
+        // borrows idle tone 1 for the downward-swept kick and silences it cleanly on release.
+        var kickRom = DemoKickRom();
+        var frames = new (int, int)[14][];
+        frames[0] = [(0x4015, 0x0F), (0x4000, 0xBC), (0x4001, 0x08), (0x4002, 0xFD), (0x4003, 0x08)]; // 440 Hz vol 12
+        frames[1] = [];
+        frames[2] = [(0x4010, 0x0F), (0x4012, 0x00), (0x4013, (kickRom.Length - 1) / 16), (0x4015, 0x1F)];
+        for (var i = 3; i < frames.Length; i++)
+        {
+            frames[i] = [];
+        }
+
+        var plain = TestVgm.Nes(frames);
+        byte[] block = [0x67, 0x66, 0xC2, .. BitConverter.GetBytes((uint)(kickRom.Length + 2)), 0x00, 0xC0, .. kickRom];
+        byte[] source = [.. plain[..0x100], .. block, .. plain[0x100..]];
+
+        var balanced = ToPsg(source, new ConversionOptions { Dpcm = DpcmStrategy.Balanced });
+        var states = Psg.States(balanced.Vgm);
+
+        Assert.True(states[2][3] < 15, "kick attacks on borrowed tone 1");
+        Assert.True(states[3][2] > states[2][2], $"kick period sweeps downward in pitch: {states[2][2]} -> {states[3][2]}");
+        Assert.Equal(15, states[10][3]); // cleanly silenced after release
+        Assert.Equal(Psg.Period(TestVgm.NesClock / (16.0 * 254)), states[10][0]); // tone 0 untouched
+
+        // Second: occupy all 3 tones (tone 0 quiet vol 1, tone 1/2 loud) so Full mode borrows
+        // active tone 0 for the kick and restores both its 440 Hz period and attenuation afterwards.
+        frames[0] =
+        [
+            (0x4015, 0x0F),
+            (0x4000, 0xB1), (0x4001, 0x08), (0x4002, 0xFD), (0x4003, 0x08), // pulse 1: 440 Hz vol 1
+            (0x4004, 0xBF), (0x4005, 0x08), (0x4006, 0xC9), (0x4007, 0x08), // pulse 2: ~554 Hz vol 15
+            (0x4008, 0xFF), (0x400A, 0x54), (0x400B, 0x08),                 // triangle: ~658 Hz
+        ];
+        var busyPlain = TestVgm.Nes(frames);
+        byte[] busySource = [.. busyPlain[..0x100], .. block, .. busyPlain[0x100..]];
+        var full = ToPsg(busySource, new ConversionOptions { Dpcm = DpcmStrategy.Full });
+        var fullStates = Psg.States(full.Vgm);
+        var expected440 = Psg.Period(TestVgm.NesClock / (16.0 * 254));
+
+        Assert.Equal(expected440, fullStates[1][0]); // playing 440 Hz before kick
+        Assert.True(fullStates[2][0] > expected440, "tone 0 borrowed for low swept kick");
+        Assert.Equal(expected440, fullStates[10][0]); // original 440 Hz period restored after kick
+        Assert.Equal(Psg.Attenuation(1), fullStates[10][1]); // original attenuation restored after kick
+    }
+
+    [Fact]
+    public void Mega_drive_dac_drums_re_synthesise_on_psg_with_dpcm_strategies()
+    {
+        var kick = TestVgm.SyntheticKickPcm(rateHz: 8820, length: 600);
+        var snare = TestVgm.SyntheticSnarePcm(seed: 17, length: 450, decayDivisor: 110.0);
+        byte[] bank = [.. kick, .. snare];
+
+        // Kick starts at frame 1 (600 * 5 = 3000 samples ≈ 4.1 frames), so frame entry 10 lands at ~frame 14.
+        var frames = Enumerable.Range(0, 22).Select(_ => new List<byte>()).ToArray();
+        frames[0].AddRange(TestVgm.Ym(0, 0x2B, 0x80));
+        frames[0].AddRange(TestVgm.Ym(1, 0xB6, 0xC0));
+        TestVgm.AppendMdDacPlay(frames[1], offset: 0, count: kick.Length, waitSamples: 5);
+        TestVgm.AppendMdDacPlay(frames[10], offset: kick.Length, count: snare.Length, waitSamples: 5);
+        var source = TestVgm.MdLooping(null, includePsgClock: true, pcmBank: bank, [.. frames.Select(f => f.ToArray())]);
+
+        var off = ToPsg(source, new ConversionOptions { Analyze = true, Dpcm = DpcmStrategy.Off });
+        var safe = ToPsg(source, new ConversionOptions { Analyze = true, Dpcm = DpcmStrategy.Safe });
+        var balanced = ToPsg(source, new ConversionOptions { Analyze = true, Dpcm = DpcmStrategy.Balanced });
+
+        Assert.True(off.IsSilent);
+        Assert.Contains(off.Warnings, warning => warning.Code == WarningCodes.DpcmDropped);
+
+        Assert.False(safe.IsSilent);
+        Assert.DoesNotContain(safe.Warnings, warning => warning.Code == WarningCodes.DpcmDropped);
+        Assert.Equal(2, Dpcm(safe)["placed"]!.GetValue<int>());
+        Assert.Equal(["noise"], Dpcm(safe)["per_host"]!.AsObject().Select(entry => entry.Key));
+        Assert.Equal([3], Psg.ChannelsWritten(safe.Vgm));
+
+        Assert.False(balanced.IsSilent);
+        Assert.Equal(2, Dpcm(balanced)["placed"]!.GetValue<int>());
+        var balancedStates = Psg.States(balanced.Vgm);
+        Assert.True(balancedStates[1][1] < 15, "kick sweeps tone 0 in balanced mode");
+        Assert.True(balancedStates[2][0] > balancedStates[1][0], "kick sweeps downward in pitch");
+        Assert.Equal(15, balancedStates[8][1]); // borrowed tone 0 silenced cleanly after release
+        Assert.True(balancedStates[14][7] < 15, "snare hits PSG noise");
+        Assert.Equal(15, balancedStates[22][7]); // noise silenced cleanly after release
+
+        Assert.True(
+            balanced.Report["metrics"]!["envelope_correlation"]!.GetValue<double>() > off.Report["metrics"]!["envelope_correlation"]!.GetValue<double>(),
+            "re-synthesised DAC drums improve envelope correlation over silent off mode");
+    }
+
+    [Fact]
+    public void A_psg_percussion_hit_reaching_the_final_frame_is_silenced_before_loop_wraparound()
+    {
+        // Looping track: tone 0 plays 440 Hz from frame 0, loop starts at frame 1, and a kick fires
+        // on the final frame (frame 4) so its span reaches frames.Count. At TotalSamples the borrowed
+        // channel must be silenced (0xBF / att 15) and the loop frame must re-establish tone 0's state.
+        var kickRom = DemoKickRom();
+        var plain = TestVgm.NesLooping(
+            loopFrame: 1,
+            [(0x4015, 0x0F), (0x4000, 0xBC), (0x4001, 0x08), (0x4002, 0xFD), (0x4003, 0x08)],
+            [],
+            [],
+            [],
+            [(0x4010, 0x0F), (0x4012, 0x00), (0x4013, (kickRom.Length - 1) / 16), (0x4015, 0x1F)]);
+        byte[] block = [0x67, 0x66, 0xC2, .. BitConverter.GetBytes((uint)(kickRom.Length + 2)), 0x00, 0xC0, .. kickRom];
+        byte[] source = [.. plain[..0x100], .. block, .. plain[0x100..]];
+        var loopOffset = BinaryPrimitives.ReadUInt32LittleEndian(source.AsSpan(0x1C));
+        BinaryPrimitives.WriteUInt32LittleEndian(source.AsSpan(0x1C), loopOffset + (uint)block.Length);
+
+        var result = ToPsg(source, new ConversionOptions { Dpcm = DpcmStrategy.Balanced });
+
+        var totalSamples = TestVgm.TotalSamples(result.Vgm);
+        var endWrites = TestVgm.Writes(result.Vgm).Where(w => w.Sample == totalSamples).Select(w => w.Value).ToList();
+        Assert.Contains(0xBF, endWrites); // borrowed idle tone 1 silenced (ch 1 att 15) at end of loop
+
+        var loopSample = TestVgm.LoopSample(result.Vgm);
+        Assert.Equal(TestVgm.FrameSamples, loopSample);
+        var loopWrites = TestVgm.Writes(result.Vgm).Where(w => w.Sample == loopSample).Select(w => w.Value).ToList();
+        Assert.Contains(loopWrites, value => (value & 0xF0) == 0x80); // tone 0 period re-synced at loop entry
+        Assert.Contains(loopWrites, value => (value & 0xF0) == 0x90); // tone 0 attenuation re-synced at loop entry
+    }
+
+    [Fact]
+    public void Sampled_bass_plays_on_psg_tones_with_balanced_and_stays_quiet_with_safe()
+    {
+        var safe = ToPsg(DemoSongs.SampledBass(), new ConversionOptions { Dpcm = DpcmStrategy.Safe });
+        var balanced = ToPsg(DemoSongs.SampledBass(), new ConversionOptions { Dpcm = DpcmStrategy.Balanced });
+
+        Assert.Equal(0, Dpcm(safe)["placed"]!.GetValue<int>());
+        Assert.True(Dpcm(balanced)["placed"]!.GetValue<int>() > 0);
+        Assert.DoesNotContain("noise", Dpcm(balanced)["per_host"]!.AsObject().Select(entry => entry.Key));
+    }
+
+    private static ConversionResult ToPsg(byte[] source, ConversionOptions? options = null) =>
+        VgmConverter.Convert(source, SoundChip.Sn76489, options);
+
+    private static JsonObject Dpcm(ConversionResult result) => result.Report["dpcm"]!.AsObject();
+
+    // Decodes the first 0xC2 DPCM sample (kick) from DemoSongs.DrumKit without touching library internals.
+    private static byte[] DemoKickRom() => TestVgm.NesDmcBlocks(DemoSongs.DrumKit())[0].Payload;
 }

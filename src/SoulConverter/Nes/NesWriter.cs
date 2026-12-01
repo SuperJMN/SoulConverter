@@ -20,17 +20,25 @@ internal static class NesWriter
     private const double TriangleLoudnessWeight = 1.5;
     private const double TriangleVariationWeight = 1.0;
 
+    // On the 2A03 non-linear TND mixer, holding the DMC DAC at its centered level 64 ducks the
+    // triangle's peak-to-peak swing from ~0.246 down to ~0.161 (~0.653x).
+    private const double DmcTriangleScale = 0.653;
+
     public static ChipWriteResult Write(MusicalTimeline source, ConversionOptions options)
     {
         var reduction = PolyphonyReducer.Reduce(source, maxTones: 3);
         var timeline = reduction.Timeline;
-        var (toneMapping, volumeGain) = PlanAssignment(timeline);
+        var dmcPlan = NesDmcEncoder.Plan(timeline, options.DpcmRoles);
+        var (toneMapping, volumeGain) = PlanAssignment(timeline, hasDmc: dmcPlan.PlacedHits > 0);
         var writes = new List<RegisterWrite>();
         var stats = new Stats();
         var pulses = new[] { new Channel(), new Channel() };
         var triangle = new Channel();
         var noise = new Channel();
         var statusWritten = false;
+        var dmcInitialized = false;
+        var dmcEndSample = 0;
+        var dmcLooping = false;
 
         foreach (var frame in timeline.Frames)
         {
@@ -45,6 +53,8 @@ internal static class NesWriter
                     pulses[1] = new Channel();
                     triangle = new Channel();
                     noise = new Channel();
+                    dmcEndSample = 0;
+                    dmcLooping = false;
                 }
             }
 
@@ -62,9 +72,45 @@ internal static class NesWriter
             UpdatePulse(writes, sample, 0x04, pulses[1], pulse2Voice, volumeGain, stats);
             UpdateTriangle(writes, sample, triangle, triangleVoice, stats);
             UpdateNoise(writes, sample, noise, frame.Noise, volumeGain, stats);
+
+            if (frame.Dmc is { Started: true, Sample: { } sampleRef } && dmcPlan.Entries.TryGetValue(sampleRef, out var dmcEntry))
+            {
+                // Initialize $4011 to centered level 64 on first use, and re-center when cutting an
+                // in-flight sample mid-way so the next delta-encoded hit starts from 64 without clipping.
+                if (!dmcInitialized || sample < dmcEndSample)
+                {
+                    writes.Add(new RegisterWrite(sample, 0x11, 64));
+                    dmcInitialized = true;
+                }
+
+                // Always clear bit 4 before loading the next sample so an in-flight DMC hit (including
+                // one still ringing across a loop wraparound) stops and setting bit 4 retriggers cleanly,
+                // while preserving bits 0..3.
+                writes.Add(new RegisterWrite(sample, 0x15, 0x0F));
+                statusWritten = true;
+
+                var control = (frame.Dmc.Looping ? 0x40 : 0x00) | (dmcEntry.RateIndex & 0x0F);
+                writes.Add(new RegisterWrite(sample, 0x10, control));
+                writes.Add(new RegisterWrite(sample, 0x12, dmcEntry.AddressByte));
+                writes.Add(new RegisterWrite(sample, 0x13, dmcEntry.LengthByte));
+                writes.Add(new RegisterWrite(sample, 0x15, 0x1F));
+                dmcLooping = frame.Dmc.Looping;
+                dmcEndSample = dmcLooping ? int.MaxValue : sample + dmcEntry.DurationSamples;
+            }
+            else if (dmcLooping && !frame.Dmc.Playing)
+            {
+                writes.Add(new RegisterWrite(sample, 0x15, 0x0F));
+                dmcEndSample = 0;
+                dmcLooping = false;
+            }
         }
 
         var writer = new VgmWriter(SoundChip.Nes2A03);
+        foreach (var block in dmcPlan.Blocks)
+        {
+            writer.WriteNesDmcBlock(block.Address, block.Payload);
+        }
+
         foreach (var write in writes)
         {
             MarkLoop(writer, timeline.LoopSample, write.Sample);
@@ -79,7 +125,7 @@ internal static class NesWriter
         var result = new ChipWriteResult
         {
             Vgm = vgm,
-            Silent = !timeline.Frames.Any(frame => frame.AnyVoicePlaying),
+            Silent = !timeline.Frames.Any(frame => frame.AnyVoicePlaying) && dmcPlan.PlacedHits == 0,
             RegisterWrites = writes.Count,
             ToneMapping = toneMapping,
         };
@@ -99,7 +145,7 @@ internal static class NesWriter
             _ => ["tone 0", "tone 1", "tone 2"],
         };
         var noiseName = timeline.Source == SoundChip.GameBoyDmg ? "DMG CH4" : "noise";
-        result.Sections["mapping"] = new JsonObject
+        var mappingSection = new JsonObject
         {
             ["pulse1"] = $"{toneNames[toneMapping[0]]} -> NES pulse 1",
             ["pulse2"] = $"{toneNames[toneMapping[1]]} -> NES pulse 2",
@@ -112,6 +158,24 @@ internal static class NesWriter
             ["noise_period_updates"] = stats.NoisePeriods,
             ["noise_error_cents"] = noiseCents,
         };
+        if (dmcPlan.PlacedHits > 0)
+        {
+            mappingSection["dmc"] = $"{(timeline.Source == SoundChip.MegaDriveYm2612 ? "YM2612 DAC" : "samples")} -> NES DMC (1-bit DPCM)";
+        }
+
+        result.Sections["mapping"] = mappingSection;
+
+        if (dmcPlan.PlacedHits > 0 || dmcPlan.DroppedOverflow > 0)
+        {
+            result.Sections["dmc"] = new JsonObject
+            {
+                ["samples"] = dmcPlan.Blocks.Count,
+                ["rom_bytes"] = dmcPlan.TotalRomBytes,
+                ["hits"] = dmcPlan.PlacedHits,
+                ["skipped_artifacts"] = dmcPlan.SkippedArtifacts,
+                ["dropped_overflow"] = dmcPlan.DroppedOverflow,
+            };
+        }
 
         if (reduction.Stats is { } polyStats)
         {
@@ -133,9 +197,17 @@ internal static class NesWriter
             });
         }
 
-        if (timeline.Source == SoundChip.MegaDriveYm2612 && timeline.Frames.Any(frame => frame.Dmc is { Started: true, Sample: not null }))
+        if (dmcPlan.DroppedOverflow > 0)
         {
-            result.Warnings.Add(new ConversionWarning(WarningCodes.DpcmDropped, "YM2612 DAC samples are dropped when targeting the NES 2A03."));
+            result.Warnings.Add(new ConversionWarning(
+                WarningCodes.DpcmDropped,
+                $"{dmcPlan.DroppedOverflow} of {dmcPlan.PlayableHits} DAC sample hit(s) exceeded the NES 2A03's 16 KB DMC address window ($C000-$FFFF) and were dropped."));
+        }
+        else if (dmcPlan.TotalTriggers > 0 && !dmcPlan.HasSampleData)
+        {
+            result.Warnings.Add(new ConversionWarning(
+                WarningCodes.DpcmDropped,
+                "Source sample triggers had no PCM data to transcode to the NES 2A03 DMC."));
         }
 
         if (timeline.Source is SoundChip.Sn76489 or SoundChip.MegaDriveYm2612 && timeline.Frames.Any(frame => frame.Noise is { Playing: true, Short: true }))
@@ -294,15 +366,16 @@ internal static class NesWriter
         }
     }
 
-    // All three SN76489 tones are identical square waves, whereas the 2A03 triangle has no volume
-    // control, a fixed loud output (roughly equal to a full-scale pulse), and half the pitch
-    // resolution. Assignment is static for the whole log so voices keep a consistent timbre. When
-    // at most two tones sound anywhere in the log, keep them on the two pulses; when all three
-    // sound, place the lowest, loudest, steadiest voice on the triangle and lift the pulses and
-    // noise to match its fixed level, capped at the 95th percentile so only isolated peaks clip.
-    private static (int[] ToneMapping, double VolumeGain) PlanAssignment(MusicalTimeline timeline)
+    // The 2A03 triangle has no volume control, a fixed loud output (roughly equal to a full-scale
+    // pulse), and half the pitch resolution. For SN76489 (three identical square waves), keep <= 2
+    // active voices on the pulses and, when all three sound, pick the lowest, loudest, steadiest
+    // voice for the triangle. For Mega Drive, PolyphonyReducer already assigned lead/harmony/bass
+    // to slots 0/1/2 (keeping <= 2 voices off slot 2). For both sources, whenever the triangle
+    // sounds, lift the pulses and noise to match its fixed level, capped at the 95th percentile so
+    // only isolated peaks clip.
+    private static (int[] ToneMapping, double VolumeGain) PlanAssignment(MusicalTimeline timeline, bool hasDmc)
     {
-        if (timeline.Source != SoundChip.Sn76489)
+        if (timeline.Source is not (SoundChip.Sn76489 or SoundChip.MegaDriveYm2612))
         {
             return ([0, 1, 2], 1.0);
         }
@@ -326,6 +399,22 @@ internal static class NesWriter
             {
                 noiseLevels.Add(frame.Noise.LinearLevel);
             }
+        }
+
+        var triangleScale = hasDmc ? DmcTriangleScale : 1.0;
+        if (timeline.Source == SoundChip.MegaDriveYm2612)
+        {
+            if (levels[2].Count == 0)
+            {
+                return ([0, 1, 2], hasDmc ? DmcTriangleScale : 1.0);
+            }
+
+            var triangleRms = Math.Sqrt(levels[2].Average(level => level * level));
+            var mdOtherLevels = new List<double>(levels[0].Count + levels[1].Count + noiseLevels.Count);
+            mdOtherLevels.AddRange(levels[0]);
+            mdOtherLevels.AddRange(levels[1]);
+            mdOtherLevels.AddRange(noiseLevels);
+            return ([0, 1, 2], ComputeTriangleGain(triangleRms, mdOtherLevels, triangleScale, allowAttenuate: hasDmc));
         }
 
         var active = Enumerable.Range(0, 3).Where(channel => levels[channel].Count > 0).ToArray();
@@ -388,22 +477,35 @@ internal static class NesWriter
         otherLevels.AddRange(levels[pulseChannels[0]]);
         otherLevels.AddRange(levels[pulseChannels[1]]);
         otherLevels.AddRange(noiseLevels);
-        if (otherLevels.Count == 0 || rms[triangleChannel] <= 0)
-        {
-            return (mapping, 1.0);
-        }
-
-        var idealGain = 1.0 / rms[triangleChannel];
-        var capLevel = Percentile(otherLevels, GainCapPercentile);
-        var maxSafeGain = capLevel > 0 ? 1.0 / capLevel : idealGain;
-        var gain = Math.Max(1.0, Math.Min(idealGain, maxSafeGain));
-        return (mapping, gain);
+        return (mapping, ComputeTriangleGain(rms[triangleChannel], otherLevels, triangleScale, allowAttenuate: false));
     }
 
-    // Without boost, keep the source's 0-15 volume as-is; when boosting, scale the unquantised
-    // linear level so quiet 2 dB PSG steps stay distinct instead of double-rounding.
+    // When DMC sits centered at $4011 = 64, the 2A03 TND mixer ducks the triangle by ~0.65x and
+    // leaves DPCM percussion quieter than full-scale pulses; allowing gain < 1.0 pulls the pulses
+    // down to match the ducked triangle and drums instead of letting pulses overpower the mix.
+    private static double ComputeTriangleGain(double triangleRms, List<double> otherLevels, double triangleScale, bool allowAttenuate)
+    {
+        if (otherLevels.Count == 0 || triangleRms <= 0)
+        {
+            return allowAttenuate ? triangleScale : 1.0;
+        }
+
+        var idealGain = triangleScale / triangleRms;
+        var capLevel = Percentile(otherLevels, GainCapPercentile);
+        var maxSafeGain = capLevel > 0 ? 1.0 / capLevel : idealGain;
+        var minGain = allowAttenuate ? 0.45 : 1.0;
+        var upperBound = allowAttenuate ? Math.Min(triangleScale, maxSafeGain) : maxSafeGain;
+        return Math.Clamp(idealGain, minGain, Math.Max(minGain, upperBound));
+    }
+
+    // Without scaling (gain == 1), keep the source's 0-15 volume as-is; when boosting or
+    // attenuating, scale from the unquantised linear level to avoid double-rounding.
     private static int ScaledVolume(bool playing, int volume, double linearLevel, double gain) =>
-        !playing ? 0 : gain <= 1.0 ? Math.Clamp(volume, 0, 15) : Math.Clamp((int)Math.Round(15.0 * linearLevel * gain), 1, 15);
+        !playing
+            ? 0
+            : Math.Abs(gain - 1.0) < 1e-6
+                ? Math.Clamp(volume, 0, 15)
+                : Math.Clamp((int)Math.Round(15.0 * linearLevel * gain), 1, 15);
 
     private static double Percentile(List<double> values, double percent)
     {

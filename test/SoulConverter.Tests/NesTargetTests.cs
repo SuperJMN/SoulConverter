@@ -311,5 +311,64 @@ public sealed class NesTargetTests
         Assert.Equal(2, frame[1].Volume);
     }
 
+    [Fact]
+    public void Mega_drive_with_headroom_scales_pulse_and_noise_volumes_to_match_the_fixed_triangle()
+    {
+        // Three FM voices at moderate TL (well below full scale) + PSG noise at att 4.
+        // PolyphonyReducer maps highest pitch (880 Hz, TL=16 -> ~0.25) -> pulse 1,
+        // middle pitch (440 Hz, TL=24 -> ~0.125) -> pulse 2, bass (130 Hz, TL=16 -> ~0.25) -> triangle.
+        var init = new List<byte>();
+        init.AddRange(SetupFmTone(0, 880.0, tl: 16));
+        init.AddRange(SetupFmTone(1, 440.0, tl: 24));
+        init.AddRange(SetupFmTone(2, 130.81, tl: 16));
+        init.AddRange(TestVgm.PsgWrite(0xE5));
+        init.AddRange(TestVgm.PsgWrite(0xF4));
+
+        var result = ToNes(TestVgm.Md(init.ToArray(), [], [], []));
+
+        var frame = ScoreDecoder.Decode(SoundChip.Nes2A03, result.Vgm)[1];
+        Assert.True(frame[2].Playing, "bass plays on the 2A03 triangle");
+        Assert.True(frame[0].Volume > 4, $"pulse 1 lifted from unscaled ~4 to {frame[0].Volume}");
+        Assert.True(frame[1].Volume > 2, $"pulse 2 lifted from unscaled ~2 to {frame[1].Volume}");
+        Assert.True(frame[3].Volume > 6, $"noise lifted from unscaled 6 to {frame[3].Volume}");
+        Assert.True(frame[0].Volume > frame[1].Volume, $"relative balance preserved: pulse 1 ({frame[0].Volume}) > pulse 2 ({frame[1].Volume})");
+    }
+
+    private static byte[] SetupFmTone(int channel, double hz, int tl)
+    {
+        var block = 0;
+        var fnum = 1;
+        for (var b = 0; b <= 7; b++)
+        {
+            var candidate = Math.Round(hz * 144.0 * (1 << (21 - b)) / TestVgm.Ym2612Clock);
+            if (candidate <= 2047)
+            {
+                block = b;
+                fnum = (int)Math.Max(1, candidate);
+                break;
+            }
+        }
+
+        int[] opOffsets = [0x00, 0x08, 0x04, 0x0C];
+        var bytes = new List<byte>();
+        bytes.AddRange(TestVgm.Ym(0, 0xB0 + channel, 0x00));
+        bytes.AddRange(TestVgm.Ym(0, 0xB4 + channel, 0xC0));
+        for (var op = 0; op < 4; op++)
+        {
+            var regOff = opOffsets[op] + channel;
+            bytes.AddRange(TestVgm.Ym(0, 0x30 + regOff, 0x01));
+            bytes.AddRange(TestVgm.Ym(0, 0x40 + regOff, op == 3 ? tl : 127));
+            bytes.AddRange(TestVgm.Ym(0, 0x50 + regOff, 0x1F));
+            bytes.AddRange(TestVgm.Ym(0, 0x60 + regOff, 0x00));
+            bytes.AddRange(TestVgm.Ym(0, 0x70 + regOff, 0x00));
+            bytes.AddRange(TestVgm.Ym(0, 0x80 + regOff, 0x0F));
+        }
+
+        bytes.AddRange(TestVgm.Ym(0, 0xA4 + channel, (block << 3) | (fnum >> 8)));
+        bytes.AddRange(TestVgm.Ym(0, 0xA0 + channel, fnum & 0xFF));
+        bytes.AddRange(TestVgm.Ym(0, 0x28, 0x80 | channel));
+        return [.. bytes];
+    }
+
     private static ConversionResult ToNes(byte[] source) => VgmConverter.Convert(source, SoundChip.Nes2A03);
 }

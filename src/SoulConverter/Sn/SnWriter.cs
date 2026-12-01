@@ -1,4 +1,5 @@
 using System.Globalization;
+using SoulConverter.Dmg;
 using SoulConverter.Model;
 using SoulConverter.Vgm;
 
@@ -8,8 +9,9 @@ namespace SoulConverter.Sn;
 /// Turns musical state into SN76489 writes, one 60 Hz (or tick) frame at a time: each tone voice
 /// becomes one PSG tone, its frequency a period and its volume an attenuation; noise becomes noise.
 /// Only voices that sound at some point are written, so a converted sound effect owns only those
-/// channels and not ones its source merely sets up or silences. What the PSG cannot play is
-/// approximated or dropped, each loss reported once.
+/// channels and not ones its source merely sets up or silences. When a DPCM strategy is enabled,
+/// source DPCM/DAC percussion (and melodic samples in balanced/full modes) is re-synthesised on
+/// PSG noise or borrowed tone channels, always restoring borrowed channels cleanly afterwards.
 /// </summary>
 internal static class SnWriter
 {
@@ -26,10 +28,13 @@ internal static class SnWriter
         var reduction = PolyphonyReducer.Reduce(source, maxTones: 3);
         var timeline = reduction.Timeline.ToGrid();
         var frames = timeline.Frames;
+        var preset = Preset.For(options.Dpcm);
+        var plan = Allocator.Plan(timeline, timeline.Log.DpcmRom, preset, options.DpcmRoles, SnPercussion.CreateTarget(options.TransposeOutOfRange));
+        var activePlan = preset.Enabled ? plan : null;
         var tones = frames.Select(frame => new[] { Tone(frame.Tone1), Tone(frame.Tone2), Tone(frame.Tone3) }).ToList();
 
         // A channel the source only set up or silenced is not claimed.
-        var sounding = Enumerable.Range(0, 3).Where(channel => tones.Any(frame => frame[channel].Audible)).ToList();
+        var sounding = Enumerable.Range(0, 3).Where(channel => tones.Any(frame => frame[channel].Audible)).ToHashSet();
         var noiseSounds = frames.Any(frame => NoiseAudible(frame.Noise));
         var transposed = false;
         var lastPeriod = new int?[3];
@@ -43,26 +48,60 @@ internal static class SnWriter
             if (timeline.LoopFrame == index)
             {
                 writer.MarkLoop();
+                if (activePlan is not null && activePlan.Stats.Placed > 0)
+                {
+                    // Re-sync cached PSG state at the loop entry so percussion borrowed near the
+                    // end of the track cannot leave stale periods or attenuations after wraparound.
+                    Array.Fill(lastPeriod, null);
+                    Array.Fill(lastAttenuation, null);
+                    noiseControl = null;
+                }
             }
 
-            foreach (var channel in sounding)
+            for (var channel = 0; channel < 3; channel++)
             {
-                var tone = tones[index][channel];
-                if (tone.Audible)
+                var host = (Host)channel;
+                if (activePlan?.ActiveVoice(host, index) is { } borrowed && borrowed.Recipe.Steps is { Count: > 0 } steps)
                 {
-                    var period = Period(tone.Frequency, options.TransposeOutOfRange, ref transposed);
-                    if (lastPeriod[channel] != period)
+                    var step = steps[Math.Min(index - borrowed.Tick, steps.Count - 1)];
+                    if (step.Period is { } period)
                     {
-                        writer.Write(0, 0x80 | (channel << 5) | (period & 0x0F));
-                        writer.Write(0, (period >> 4) & 0x3F);
-                        lastPeriod[channel] = period;
+                        WriteTonePeriod(writer, lastPeriod, channel, period);
                     }
+
+                    transposed |= step.Transposed;
+                    WriteAttenuation(writer, lastAttenuation, channel, step.Volume);
+                }
+                else if (sounding.Contains(channel))
+                {
+                    var tone = tones[index][channel];
+                    if (tone.Audible)
+                    {
+                        var period = Period(tone.Frequency, options.TransposeOutOfRange, ref transposed);
+                        WriteTonePeriod(writer, lastPeriod, channel, period);
+                    }
+
+                    WriteAttenuation(writer, lastAttenuation, channel, tone.Audible ? tone.Volume : 0);
+                }
+                else if (activePlan is not null && activePlan.ReleasedAt(index).Contains(host))
+                {
+                    WriteAttenuation(writer, lastAttenuation, channel, 0);
+                }
+            }
+
+            if (activePlan?.ActiveVoice(Host.Ch4, index) is { } borrowedNoise && borrowedNoise.Recipe.Steps is { Count: > 0 } noiseSteps)
+            {
+                var step = noiseSteps[Math.Min(index - borrowedNoise.Tick, noiseSteps.Count - 1)];
+                var isAttack = index == borrowedNoise.Tick;
+                if (step.NoiseControl is { } control && (control != noiseControl || isAttack))
+                {
+                    writer.Write(0, 0xE0 | control);
+                    noiseControl = control;
                 }
 
-                WriteAttenuation(writer, lastAttenuation, channel, tone.Audible ? tone.Volume : 0);
+                WriteAttenuation(writer, lastAttenuation, 3, step.Volume);
             }
-
-            if (noiseSounds)
+            else if (noiseSounds)
             {
                 // A silent noise keeps its control, so it is not rewritten for nothing. A restart
                 // rewrites it, which restarts the PSG generator too.
@@ -77,17 +116,41 @@ internal static class SnWriter
 
                 WriteAttenuation(writer, lastAttenuation, 3, audible ? noise.Volume : 0);
             }
+            else if (activePlan is not null && activePlan.ReleasedAt(index).Contains(Host.Ch4))
+            {
+                WriteAttenuation(writer, lastAttenuation, 3, 0);
+            }
+        }
+
+        // Silence any percussion voice whose span reached the final frame so it does not keep
+        // sounding past the end of the track or leak across a loop jump.
+        if (activePlan is not null)
+        {
+            var tailReleases = activePlan.ReleasedAt(frames.Count);
+            if (tailReleases.Count > 0)
+            {
+                writer.WaitUntil(timeline.TotalSamples);
+                foreach (var host in tailReleases)
+                {
+                    WriteAttenuation(writer, lastAttenuation, (int)host, 0);
+                }
+            }
         }
 
         var vgm = writer.Finish(timeline.TotalSamples, timeline.Log.Gd3, $"Converted from {timeline.Source.DisplayName()} by SoulConverter");
         var result = new ChipWriteResult
         {
             Vgm = vgm,
-            Silent = sounding.Count == 0 && !noiseSounds,
+            Silent = sounding.Count == 0 && !noiseSounds && plan.Stats.Placed == 0,
             RegisterWrites = writer.RegisterWrites,
         };
         result.Output["ticks"] = frames.Count;
         result.Output["loop_tick"] = timeline.LoopFrame;
+        if (plan.Stats.Hits != 0 || timeline.Log.DpcmRom.Count != 0)
+        {
+            result.Sections["dpcm"] = plan.ToReportSection(timeline.Log);
+        }
+
         if (reduction.Stats is { } polyStats)
         {
             result.Sections["polyphony"] = polyStats.ToJson();
@@ -97,7 +160,7 @@ internal static class SnWriter
             }
         }
 
-        AddLosses(result, timeline, transposed);
+        AddLosses(result, timeline, plan, transposed);
         return result;
     }
 
@@ -111,6 +174,16 @@ internal static class SnWriter
 
         var decibels = 20 * Math.Log10(15.0 / Math.Min(volume, 15));
         return Math.Clamp((int)Math.Round(decibels / 2), 0, Silent - 1);
+    }
+
+    private static void WriteTonePeriod(VgmWriter writer, int?[] lastPeriod, int channel, int period)
+    {
+        if (lastPeriod[channel] != period)
+        {
+            writer.Write(0, 0x80 | (channel << 5) | (period & 0x0F));
+            writer.Write(0, (period >> 4) & 0x3F);
+            lastPeriod[channel] = period;
+        }
     }
 
     private static void WriteAttenuation(VgmWriter writer, int?[] last, int channel, int volume)
@@ -167,9 +240,10 @@ internal static class SnWriter
         return (noise.Short ? 0x00 : 0x04) | rate;
     }
 
-    private static void AddLosses(ChipWriteResult result, MusicalTimeline timeline, bool transposed)
+    private static void AddLosses(ChipWriteResult result, MusicalTimeline timeline, AllocationPlan plan, bool transposed)
     {
         var frames = timeline.Frames;
+        var log = timeline.Log;
         var nes = timeline.Source == SoundChip.Nes2A03;
         if (frames.Any(frame => OffDuty(frame.Tone1) || OffDuty(frame.Tone2)))
         {
@@ -201,10 +275,51 @@ internal static class SnWriter
             }
         }
 
-        if (frames.Any(frame => frame.Dmc is { Started: true, Sample.Length: > 1 } || frame.Dmc.DirectLevel != 0))
+        var hasSampleActivity = frames.Any(frame => frame.Dmc is { Started: true, Sample.Length: > 1 } || frame.Dmc.DirectLevel != 0);
+        var hasSampleData = log.DpcmRom.Count != 0 || timeline.PcmSamples is { Count: > 0 };
+        var label = timeline.Source == SoundChip.MegaDriveYm2612 ? "YM2612 DAC" : "DPCM";
+        if (!plan.Preset.Enabled && hasSampleActivity)
         {
-            var label = timeline.Source == SoundChip.MegaDriveYm2612 ? "YM2612 DAC" : "DPCM";
-            result.Warnings.Add(new ConversionWarning(WarningCodes.DpcmDropped, $"{label} samples are dropped: the SN76489 has no sample channel"));
+            result.Warnings.Add(new ConversionWarning(
+                WarningCodes.DpcmDropped,
+                $"{label} samples are dropped: the SN76489 has no sample channel; re-synthesise them with the safe, balanced or full DPCM strategy"));
+        }
+        else if (plan.Preset.Enabled)
+        {
+            if (hasSampleActivity && !hasSampleData)
+            {
+                result.Warnings.Add(new ConversionWarning(
+                    WarningCodes.DpcmDropped,
+                    $"{label} triggers had no sample data to re-synthesise on the SN76489"));
+            }
+            else if (plan.Stats.Hits != 0)
+            {
+                var missed = plan.Stats.DroppedTooCostly + plan.Stats.DroppedNoHost;
+                if (missed != 0)
+                {
+                    result.Warnings.Add(new ConversionWarning(
+                        WarningCodes.DpcmHitsDropped,
+                        $"{missed} of {plan.Stats.Hits} {label} hits were dropped because no SN76489 channel was free enough to carry them."));
+                }
+
+                foreach (var (sample, analysis) in plan.Analyses.OrderByDescending(entry => plan.HitCounts.GetValueOrDefault(entry.Key)))
+                {
+                    if (!analysis.Overridden && analysis.Confidence < 0.35 && plan.HitCounts.GetValueOrDefault(sample) > 1)
+                    {
+                        result.Warnings.Add(new ConversionWarning(
+                            WarningCodes.DpcmLowConfidence,
+                            string.Create(CultureInfo.InvariantCulture, $"sample 0x{sample.Address:X4} was classified as {analysis.Role.ToName()} with low confidence ({analysis.Confidence:0.00}); listen to it and force its role if it is wrong.")));
+                    }
+                }
+            }
+        }
+
+        var directDacWrites = log.Writes.Count(write => log.Chip == SoundChip.Nes2A03 && write.Register == 0x11);
+        if (directDacWrites > 50 && log.DpcmRom.Count == 0)
+        {
+            result.Warnings.Add(new ConversionWarning(
+                WarningCodes.PcmStream,
+                $"{directDacWrites} direct writes to $4011 with no sample data: this song streams PCM in software (usually speech), which cannot be re-synthesised and is not converted."));
         }
 
         if (frames.Any(frame => frame.StereoSplit))

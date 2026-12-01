@@ -114,14 +114,15 @@ public static class VgmConverter
         VgmLogReader.DetectChip(VgmLogReader.Decompress(source.Span), sourceName ?? "<memory>");
 
     /// <summary>
-    /// The distinct DPCM samples a NES 2A03 log plays, decoded, with the role each would be played
-    /// as on a Game Boy, to judge the classification by ear.
+    /// The distinct DPCM or YM2612 DAC samples a NES 2A03 or Mega Drive log plays, decoded, with
+    /// the role each would be played as on a target without a sample channel, to judge the
+    /// classification by ear.
     /// </summary>
     public static IReadOnlyList<DpcmSample> AnalyzeDpcm(ReadOnlyMemory<byte> source, ConversionOptions? options = null)
     {
         options ??= ConversionOptions.Default;
         var log = VgmLogReader.Read(VgmLogReader.Decompress(source.Span), options.SourceName ?? "<memory>");
-        if (log.Chip != SoundChip.Nes2A03)
+        if (log.Chip is not (SoundChip.Nes2A03 or SoundChip.MegaDriveYm2612))
         {
             return [];
         }
@@ -130,7 +131,7 @@ public static class VgmConverter
         var refs = timeline.Frames.Where(frame => frame.Dmc is { Started: true, Sample: not null }).Select(frame => frame.Dmc.Sample!);
         return
         [
-            .. Dmg.Dpcm.AnalyzeAll(log.DpcmRom, refs, options.DpcmRoles).Select(entry => new DpcmSample(
+            .. Dmg.Dpcm.AnalyzeAll(log.DpcmRom, refs, options.DpcmRoles, timeline.PcmSamples).Select(entry => new DpcmSample(
                 entry.Key.Address,
                 entry.Key.Length,
                 entry.Key.RateIndex,

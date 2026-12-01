@@ -25,6 +25,6 @@ public enum VolumeMode
     /// <summary>A fixed volume per tick equal to the source's, re-triggering the channel whenever it changes.</summary>
     Retrigger,
 
-    /// <summary>The source's envelope mapped onto the Game Boy's envelope unit once per note: smaller and click-free.</summary>
+    /// <summary>Fits the Game Boy's 64 Hz hardware envelope to each note's volume curve: smaller and click-free.</summary>
     Envelope,
 }

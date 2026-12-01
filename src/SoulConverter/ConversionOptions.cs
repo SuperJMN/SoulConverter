@@ -19,8 +19,8 @@ public sealed record ConversionOptions
     /// </summary>
     public double TickHz { get; init; } = 60.0;
 
-    /// <summary>How a Game Boy target follows the source's volume.</summary>
-    public VolumeMode VolumeMode { get; init; } = VolumeMode.Retrigger;
+    /// <summary>How a Game Boy target follows the source's volume. Defaults to <see cref="VolumeMode.Envelope"/>.</summary>
+    public VolumeMode VolumeMode { get; init; } = VolumeMode.Envelope;
 
     /// <summary>
     /// Raise notes below the target's range by whole octaves (and report it). When false, a Game

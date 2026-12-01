@@ -18,7 +18,7 @@ public static class CommandLine
     private const string Usage =
         """
         usage: soulconverter convert INPUT [-o OUT] [--to auto|nes|gb|sms|md] [--tick-hz N]
-                                     [--volume-mode retrigger|envelope] [--no-transpose]
+                                     [--volume-mode envelope|retrigger] [--no-transpose]
                                      [--dpcm off|safe|balanced|full] [--variants]
                                      [--dpcm-role ADDR=ROLE]... [--dpcm-dump DIR]
                                      [--report DIR] [--wav] [--spectrogram] [--quiet]
@@ -27,6 +27,8 @@ public static class CommandLine
         Converts VGM/VGZ logs between the NES 2A03 (nes), the Game Boy DMG (gb), the
         SN76489 of the Master System and Game Gear (sms) and the Sega Mega Drive
         YM2612 + SN76489 (md). INPUT is a file or a directory.
+        --volume-mode defaults to envelope on gb, fitting DMG hardware envelopes to
+        software fades; use retrigger for exact per-tick volume writes.
         --dpcm / --variants re-synthesise NES DPCM and Mega Drive DAC percussion on gb
         and sms targets; Mega Drive DAC transcodes natively to 1-bit DPCM on nes.
         """;
@@ -303,7 +305,7 @@ public static class CommandLine
 
         public double TickHz { get; private set; } = 60.0;
 
-        public VolumeMode VolumeMode { get; private set; } = VolumeMode.Retrigger;
+        public VolumeMode VolumeMode { get; private set; } = ConversionOptions.Default.VolumeMode;
 
         public bool NoTranspose { get; private set; }
 

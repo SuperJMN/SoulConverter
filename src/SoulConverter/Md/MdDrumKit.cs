@@ -37,10 +37,13 @@ internal static class MdDrumKit
     public const int ClosedHatDecay1Rate = 25;
     public const int OpenHatDecay1Rate = 20;
 
-    // Mix levels for FM drums relative to melodic FM voices: tuck metallic hats back so they sit
-    // like crisp bronze studio hi-hats instead of a chaotic noise wash.
-    public const double HatMixGain = 0.52;
-    public const double TomMixGain = 0.90;
+    // Real Mega Drive mix headroom (matching Sonic 2 / Streets of Rage YM2612 hardware balance):
+    // on YM2612 silicon the 8-bit DAC (0..255) shares full scale with a single FM channel at TL=0,
+    // so melodic FM voices sit at TL 14..22 while DAC kicks/snares punch at full scale above them.
+    public const double MelodicLeadMixGain = 0.22;  // full-volume lead -> TL 17..22
+    public const double MelodicBassMixGain = 0.30;  // triangle bass -> TL 14
+    public const double HatMixGain = 0.26;          // crisp FM hats -> TL 15..19 (just above leads)
+    public const double TomMixGain = 0.48;          // punchy FM toms -> TL 8..11
 
     // Tom pitch-drop envelope: starts ~4.3 semitones sharp and settles to target pitch over ~36 ms.
     public static readonly (int OffsetSamples, double PitchRatio)[] TomPitchSteps =
@@ -73,8 +76,8 @@ internal static class MdDrumKit
     {
         var gain = velocity switch
         {
-            DrumVelocity.Soft => 0.42,
-            DrumVelocity.Medium => 0.70,
+            DrumVelocity.Soft => 0.68,
+            DrumVelocity.Medium => 0.85,
             _ => 1.00,
         };
 
@@ -156,8 +159,8 @@ internal static class MdDrumKit
                 + (cBody[i] * 1.75)
                 + (cWood1[i] * 1.12)
                 + (cWood2[i] * 0.65)
-                + (cWire[i] * 0.14)
-                + (cSizzle[i] * 0.22);
+                + (cWire[i] * 0.16)
+                + (cSizzle[i] * 0.30);
         }
 
         // Early room reflections (in samples at 11025 Hz: ~6, 13.5, 23, 35, 50 ms).
@@ -196,20 +199,20 @@ internal static class MdDrumKit
                 + (Math.Sin(shellPhase) * Math.Exp(-t / 0.038) * 2.95)
                 + (Math.Sin(woodPhase) * Math.Exp(-t / 0.022) * 1.35);
 
-            // Punchy woody stick-crack transient (~5 ms) preserves natural acoustic crest factor.
+            // Punchy woody stick-crack transient (~5.5 ms) preserves natural acoustic crest factor.
             var stick = ((cBody[i] * 1.70)
                 + (cWood1[i] * 1.50)
                 + (cWood2[i] * 1.05)
-                + (cWire[i] * 0.20)
-                + (cSizzle[i] * 0.62)) * Math.Exp(-t / 0.0045);
+                + (cWire[i] * 0.24)
+                + (cSizzle[i] * 0.78)) * Math.Exp(-t / 0.0055);
 
             // Warm cavity resonance + restrained snare-wire rattle.
             var body = ((cSub[i] * 1.05)
                 + (cBody[i] * 2.25)
                 + (cWood1[i] * 1.30)
                 + (cWood2[i] * 0.72)
-                + (cWire[i] * 0.10)
-                + (cSizzle[i] * 0.22)) * Math.Exp(-t / 0.052);
+                + (cWire[i] * 0.14)
+                + (cSizzle[i] * 0.32)) * Math.Exp(-t / 0.052);
 
             // Studio room bloom (~9 ms rise, ~88 ms warm decay).
             var room = roomSource[i] * 0.35;
@@ -223,10 +226,10 @@ internal static class MdDrumKit
             }
 
             var roomEnv = (1.0 - Math.Exp(-t / 0.009)) * Math.Exp(-t / 0.088);
-            var roomSignal = room * 0.34 * roomEnv;
+            var roomSignal = room * 0.36 * roomEnv;
 
-            // Gentle analog tape warmth without flattening the initial crack.
-            var mixed = Math.Tanh((shell + stick + body + roomSignal) * 0.14);
+            // Warm analog console saturation for full 8-bit DAC perceived punch.
+            var mixed = Math.Tanh((shell + stick + body + roomSignal) * 0.22);
 
             var attack = i < 2 ? (i + 1) / 2.0 : 1.0;
             var remaining = length - 1 - i;
@@ -240,7 +243,7 @@ internal static class MdDrumKit
             }
         }
 
-        var scale = peak > 1e-9 ? (0.98 * gain) / peak : 0.0;
+        var scale = peak > 1e-9 ? (0.99 * gain) / peak : 0.0;
         var pcm = new byte[length];
         for (var i = 0; i < length; i++)
         {
@@ -308,5 +311,5 @@ internal static class MdDrumKit
     }
 
     private static byte ToUnsigned8(double sample) =>
-        (byte)Math.Clamp((int)Math.Round((sample * 124.0) + 128.0), 0, 255);
+        (byte)Math.Clamp((int)Math.Round((sample * 126.0) + 128.0), 0, 255);
 }

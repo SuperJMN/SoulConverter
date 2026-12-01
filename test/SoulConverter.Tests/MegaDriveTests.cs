@@ -1230,6 +1230,26 @@ public sealed class MegaDriveTests
         Assert.Contains(TestVgm.AllWrites(kit.Vgm), w => w.Command == 0x53 && w.Register == 0x1B4 && w.Value == 0x80);
     }
 
+    [Fact]
+    public void Kit_mode_leaves_mega_drive_melodic_fm_headroom_so_dac_drums_punch_over_the_mix()
+    {
+        var source = DemoSongs.DrumKit();
+        var faithful = VgmConverter.Convert(source, SoundChip.MegaDriveYm2612, new ConversionOptions { MegaDriveDrums = MegaDriveDrums.Faithful });
+        var kit = VgmConverter.Convert(source, SoundChip.MegaDriveYm2612, new ConversionOptions { MegaDriveDrums = MegaDriveDrums.Kit });
+
+        static int MinActiveCarrierTl(byte[] vgm) =>
+            TestVgm.AllWrites(vgm)
+                .Where(w => w.Command == 0x52 && w.Register is 0x4C or 0x4D or 0x4E && w.Value < 127)
+                .Min(w => w.Value);
+
+        var faithfulMinTl = MinActiveCarrierTl(faithful.Vgm);
+        var kitMinTl = MinActiveCarrierTl(kit.Vgm);
+
+        Assert.True(faithfulMinTl <= 4, $"faithful melodic FM should stay near full scale, got TL={faithfulMinTl}");
+        Assert.True(kitMinTl >= 12, $"kit melodic FM must leave YM2612 headroom over 8-bit DAC drums (TL >= 12), got TL={kitMinTl}");
+        Assert.True(kitMinTl <= 24, $"kit melodic FM should stay audible in commercial MD range (TL <= 24), got TL={kitMinTl}");
+    }
+
     private static double WaveformCorrelation(byte[] sourcePcm, double sourceRateHz, double[] decoded, double decodedRateHz)
     {
         var count = Math.Min(sourcePcm.Length, (int)(decoded.Length * sourceRateHz / decodedRateHz));

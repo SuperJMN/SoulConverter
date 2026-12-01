@@ -129,7 +129,7 @@ internal static class MdWriter
             for (var ch = 0; ch < toneCount; ch++)
             {
                 var voice = ch < frame.ToneCount ? frame.Tone(ch) : default;
-                fmSounded |= UpdateFmChannel(events, ref sequence, sample, ch, voice, fmStates[ch]);
+                fmSounded |= UpdateFmChannel(events, ref sequence, sample, ch, voice, fmStates[ch], upgradeDrums);
             }
 
             if (noiseSounds)
@@ -287,12 +287,14 @@ internal static class MdWriter
         int sample,
         int channel,
         ToneVoice voice,
-        FmChannelState state)
+        FmChannelState state,
+        bool kitMix)
     {
         var port = channel < 3 ? 0 : 1;
         var chOffset = channel % 3;
         var keyCode = channel < 3 ? channel : channel + 1;
-        var audible = voice.Playing && voice.FrequencyHz > 0.0 && EffectiveAmplitude(voice) > 0.0;
+        var amplitude = EffectiveAmplitude(voice, kitMix);
+        var audible = voice.Playing && voice.FrequencyHz > 0.0 && amplitude > 0.0;
 
         if (!audible)
         {
@@ -308,7 +310,7 @@ internal static class MdWriter
 
         var patch = SelectPatch(voice);
         var (fnum, block) = Ym2612.EncodeFrequency(voice.FrequencyHz, FmClock);
-        var tl = Ym2612.LinearToTotalLevel(EffectiveAmplitude(voice));
+        var tl = Ym2612.LinearToTotalLevel(amplitude);
         var pan = (voice.PanLeft ? 0x80 : 0) | (voice.PanRight ? 0x40 : 0);
         if (pan == 0)
         {
@@ -399,21 +401,23 @@ internal static class MdWriter
         }
     }
 
-    private static double EffectiveAmplitude(ToneVoice voice)
+    private static double EffectiveAmplitude(ToneVoice voice, bool kitMix)
     {
         if (!voice.Playing)
         {
             return 0.0;
         }
 
-        // Balance the NES fixed-level triangle slightly below full-scale pulses, matching how the
-        // 2A03 mixer sits and keeping RMS aligned.
+        // Balance the NES fixed-level triangle slightly below full-scale pulses in faithful mode.
+        // In kit mode, give melodic FM voices authentic Mega Drive headroom (TL 14..22, matching
+        // commercial YM2612 mixes) so full-scale 8-bit DAC kicks and snares punch over the melody.
         if (voice.Timbre == Timbre.Triangle)
         {
-            return 0.85;
+            return kitMix ? MdDrumKit.MelodicBassMixGain : 0.85;
         }
 
-        return Math.Clamp(voice.LinearLevel, 0.0, 1.0);
+        var level = Math.Clamp(voice.LinearLevel, 0.0, 1.0);
+        return kitMix ? level * MdDrumKit.MelodicLeadMixGain : level;
     }
 
     private static FmPatch SelectPatch(ToneVoice voice) => voice.Timbre switch

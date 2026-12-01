@@ -35,6 +35,12 @@ public sealed record ConversionOptions
     public IReadOnlyDictionary<int, DpcmRole>? DpcmRoles { get; init; }
 
     /// <summary>
+    /// How a Mega Drive target translates 8-bit noise and NES DPCM percussion. Defaults to
+    /// <see cref="MegaDriveDrums.Faithful"/>.
+    /// </summary>
+    public MegaDriveDrums MegaDriveDrums { get; init; } = MegaDriveDrums.Faithful;
+
+    /// <summary>
     /// Also render both logs and measure how alike they sound: fills <see cref="ConversionResult.SourceAudio"/>,
     /// <see cref="ConversionResult.TargetAudio"/> and the report's metrics. Off by default because
     /// a build does not need it and rendering takes far longer than converting.

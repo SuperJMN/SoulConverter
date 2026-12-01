@@ -32,6 +32,11 @@ public static class ReportText
             settingsLine += $", volume mode {Text(settings["volume_mode"])}, transpose {(settings["transpose_out_of_range"]!.GetValue<bool>() ? "on" : "off")}";
         }
 
+        if (report["md_drums"] is not null && settings["md_drums"] is not null)
+        {
+            settingsLine += $", md drums {Text(settings["md_drums"])}";
+        }
+
         lines.Add(settingsLine);
 
         var metrics = report["metrics"] as JsonObject is { Count: > 0 } measured ? measured : null;
@@ -115,6 +120,36 @@ public static class ReportText
         {
             lines.Add(string.Empty);
             lines.Add($"YM2612 DAC: {Int(dac["samples"])} sample(s), {Int(dac["bank_bytes"])} PCM bank bytes, {Int(dac["hits"])} hit(s) transcoded");
+        }
+
+        if (report["md_drums"] is JsonObject mdDrums)
+        {
+            lines.Add(string.Empty);
+            var parts = new List<string>
+            {
+                $"kick {Int(mdDrums["kick"])}",
+                $"snare {Int(mdDrums["snare"])}",
+                $"closed_hat {Int(mdDrums["closed_hat"])}",
+                $"open_hat {Int(mdDrums["open_hat"])}",
+                $"tom {Int(mdDrums["tom"])}",
+                $"passthrough_noise {Int(mdDrums["passthrough_noise"])}",
+            };
+            if (Int(mdDrums["merged_noise"]) > 0)
+            {
+                parts.Add($"merged_noise {Int(mdDrums["merged_noise"])}");
+            }
+
+            if (Int(mdDrums["verbatim_dac"]) > 0)
+            {
+                parts.Add($"verbatim_dac {Int(mdDrums["verbatim_dac"])}");
+            }
+
+            if (Int(mdDrums["skipped_artifacts"]) > 0)
+            {
+                parts.Add($"skipped_artifacts {Int(mdDrums["skipped_artifacts"])}");
+            }
+
+            lines.Add($"Mega Drive drum kit: {string.Join(", ", parts)}");
         }
 
         if (report["dmc"] is JsonObject dmc && (Int(dmc["hits"]) > 0 || Int(dmc["dropped_overflow"]) > 0))

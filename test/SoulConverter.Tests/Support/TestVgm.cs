@@ -268,6 +268,34 @@ public static class TestVgm
         return pcm;
     }
 
+    /// <summary>Synthetic 1-bit NES DPCM pitched tom (downward-swept decaying mid-band drum at rate 15).</summary>
+    public static byte[] SyntheticNesDmcTom(int byteLength = 321)
+    {
+        const double rateHz = NesClock / 54.0;
+        var totalBits = byteLength * 8;
+        var payload = new byte[byteLength];
+        var level = 64.0;
+        var phase = 0.0;
+        for (var i = 0; i < totalBits; i++)
+        {
+            var t = i / rateHz;
+            var freq = 280.0 + (120.0 * Math.Exp(-t / 0.025));
+            phase += (2.0 * Math.PI * freq) / rateHz;
+            var target = 64.0 + (50.0 * Math.Exp(-t / 0.045) * Math.Sin(phase));
+            if (target >= level)
+            {
+                payload[i >> 3] |= (byte)(1 << (i & 7));
+                level = Math.Min(126.0, level + 2.0);
+            }
+            else
+            {
+                level = Math.Max(0.0, level - 2.0);
+            }
+        }
+
+        return payload;
+    }
+
     /// <summary>Appends a Mega Drive <c>0xE0</c> seek and <paramref name="count"/> <c>0x8n</c> DAC commands.</summary>
     public static void AppendMdDacPlay(List<byte> target, int offset, int count, int waitSamples)
     {

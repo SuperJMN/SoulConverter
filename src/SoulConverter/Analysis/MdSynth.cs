@@ -24,7 +24,7 @@ internal static class MdSynth
     private static readonly double[] NoiseLong = Oscillators.LfsrSequence(bits: 15, tap: 1);
     private static readonly double[] NoiseShort = Oscillators.LfsrSequence(bits: 15, tap: 6);
 
-    public static RenderedAudio Render(VgmLog log, MusicalTimeline? timeline, double tickHz)
+    public static RenderedAudio Render(VgmLog log, MusicalTimeline? timeline, double tickHz, bool directTones = false)
     {
         var totalSamples = log.TotalSamples;
         var psgClock = log.SecondaryClockHz > 0 ? log.SecondaryClockHz : VgmWriter.SnClockHz;
@@ -54,14 +54,14 @@ internal static class MdSynth
         }
 
         var tl = timeline ?? Ym2612.Replay(log, tickHz);
-        var frequencies = ExtractFrequencies(tl);
+        var frequencies = ExtractFrequencies(tl, directTones);
         return new RenderedAudio(output, frequencies);
     }
 
-    private static Dictionary<string, double[]> ExtractFrequencies(MusicalTimeline timeline)
+    private static Dictionary<string, double[]> ExtractFrequencies(MusicalTimeline timeline, bool directTones)
     {
         var grid = timeline.ToGrid();
-        var useDirect = grid.Frames.All(frame =>
+        var useDirect = directTones || grid.Frames.All(frame =>
         {
             for (var ch = 3; ch < frame.ToneCount; ch++)
             {

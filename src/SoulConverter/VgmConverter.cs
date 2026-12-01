@@ -57,17 +57,23 @@ public static class VgmConverter
 
         warnings.AddRange(written.Warnings);
 
+        var settings = new JsonObject
+        {
+            ["tick_hz"] = options.TickHz,
+            ["volume_mode"] = options.VolumeMode == VolumeMode.Envelope ? "envelope" : "retrigger",
+            ["transpose_out_of_range"] = options.TransposeOutOfRange,
+            ["dpcm"] = Dmg.Preset.For(options.Dpcm).Name,
+        };
+        if (target == SoundChip.MegaDriveYm2612)
+        {
+            settings["md_drums"] = options.MegaDriveDrums == MegaDriveDrums.Kit ? "kit" : "faithful";
+        }
+
         var report = new JsonObject
         {
             ["source"] = SourceSection(log, name),
             ["output"] = OutputSection(written, target),
-            ["settings"] = new JsonObject
-            {
-                ["tick_hz"] = options.TickHz,
-                ["volume_mode"] = options.VolumeMode == VolumeMode.Envelope ? "envelope" : "retrigger",
-                ["transpose_out_of_range"] = options.TransposeOutOfRange,
-                ["dpcm"] = Dmg.Preset.For(options.Dpcm).Name,
-            },
+            ["settings"] = settings,
         };
         foreach (var (key, section) in written.Sections.ToList())
         {
@@ -80,11 +86,12 @@ public static class VgmConverter
         if (options.Analyze)
         {
             var sourceRender = reader.Render(log, timeline.OnGrid ? timeline : null, options.TickHz);
-            var targetRender = writer.Render(VgmLogReader.Read(written.Vgm, "<converted>"), null, options.TickHz);
+            var targetRender = writer.Render(VgmLogReader.Read(written.Vgm, "<converted>"), null, options.TickHz, directTones: true);
             sourceAudio = sourceRender.Samples;
             targetAudio = targetRender.Samples;
             metrics = Metrics.Compare(sourceRender, targetRender, "source", "target", written.ToneMapping);
-            AddMetricWarnings(warnings, metrics);
+            var skipNoiseWarning = target == SoundChip.MegaDriveYm2612 && options.MegaDriveDrums == MegaDriveDrums.Kit;
+            AddMetricWarnings(warnings, metrics, skipNoiseWarning);
         }
 
         report["metrics"] = metrics;
@@ -243,7 +250,7 @@ public static class VgmConverter
         return array;
     }
 
-    private static void AddMetricWarnings(List<ConversionWarning> warnings, JsonObject metrics)
+    private static void AddMetricWarnings(List<ConversionWarning> warnings, JsonObject metrics, bool skipNoiseActivity = false)
     {
         var envelope = metrics["envelope_correlation"]!.GetValue<double>();
         if (envelope < EnvelopeWarnCorrelation)
@@ -255,6 +262,11 @@ public static class VgmConverter
 
         foreach (var (name, channel) in metrics["channels"]!.AsObject())
         {
+            if (skipNoiseActivity && name == "noise")
+            {
+                continue;
+            }
+
             var agreement = channel!["activity_agreement"]!.GetValue<double>();
             if (agreement < ActivityWarnAgreement)
             {

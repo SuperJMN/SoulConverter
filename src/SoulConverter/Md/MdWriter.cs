@@ -40,27 +40,81 @@ internal static class MdWriter
         var frames = timeline.Frames;
         var events = new List<MdEvent>();
         var sequence = 0;
+        var upgradeDrums = options.MegaDriveDrums == MegaDriveDrums.Kit;
+        var sourceToneCount = frames.Count > 0 ? frames.Max(frame => frame.ToneCount) : 3;
 
-        // 1. Transcode source DPCM/PCM samples into YM2612 channel 6 DAC bank if any exist.
-        var (pcmBank, dacEntries, dacHits) = BuildDacBank(timeline);
-        var hasDac = pcmBank.Count > 0 && dacHits > 0;
-        if (hasDac)
+        List<byte> pcmBank;
+        int dacSamples;
+        int dacHits;
+        bool hasDac;
+        bool fmDrumsSounded = false;
+        MdDrumPlan? drumPlan = null;
+
+        // 1. Build CH6 DAC bank and schedule DAC / FM percussion depending on drum mode.
+        if (upgradeDrums)
         {
-            // Enable CH6 DAC mode (0x2B = 0x80), center the DAC at silence (0x2A = 0x80), and pan CH6 L+R.
-            events.Add(MdEvent.Ym(0, sequence++, 0, 0x2B, 0x80));
-            events.Add(MdEvent.Ym(0, sequence++, 0, 0x2A, 0x80));
-            events.Add(MdEvent.Ym(0, sequence++, 1, 0xB6, 0xC0));
-            ScheduleDacPlayback(timeline, dacEntries, events, ref sequence);
+            var spareBeforeDac = Math.Max(0, 5 - sourceToneCount);
+            drumPlan = MdDrumClassifier.Plan(
+                timeline,
+                options,
+                allowFmHats: spareBeforeDac >= 1,
+                allowFmToms: spareBeforeDac >= 2);
+            (pcmBank, var kitEntries, var verbatimEntries, dacSamples, dacHits) = BuildKitDacBank(timeline, drumPlan);
+            hasDac = pcmBank.Count > 0 && dacHits > 0;
+            if (hasDac)
+            {
+                events.Add(MdEvent.Ym(0, sequence++, 0, 0x2B, 0x80));
+                events.Add(MdEvent.Ym(0, sequence++, 0, 0x2A, 0x80));
+                events.Add(MdEvent.Ym(0, sequence++, 1, 0xB6, 0xC0));
+                ScheduleKitDacPlayback(timeline, drumPlan, kitEntries, verbatimEntries, events, ref sequence);
+            }
+        }
+        else
+        {
+            (pcmBank, var dacEntries, dacHits) = BuildDacBank(timeline);
+            dacSamples = dacEntries.Count;
+            hasDac = pcmBank.Count > 0 && dacHits > 0;
+            if (hasDac)
+            {
+                // Enable CH6 DAC mode (0x2B = 0x80), center the DAC at silence (0x2A = 0x80), and pan CH6 L+R.
+                events.Add(MdEvent.Ym(0, sequence++, 0, 0x2B, 0x80));
+                events.Add(MdEvent.Ym(0, sequence++, 0, 0x2A, 0x80));
+                events.Add(MdEvent.Ym(0, sequence++, 1, 0xB6, 0xC0));
+                ScheduleDacPlayback(timeline, dacEntries, events, ref sequence);
+            }
         }
 
         // 2. Map tonal voices onto YM2612 FM channels (0..4 if DAC uses CH6, else 0..5).
         var maxFmChannels = hasDac ? 5 : 6;
-        var toneCount = Math.Min(maxFmChannels, frames.Count > 0 ? frames.Max(frame => frame.ToneCount) : 3);
+        var toneCount = Math.Min(maxFmChannels, sourceToneCount);
         var fmStates = Enumerable.Range(0, toneCount).Select(_ => new FmChannelState()).ToArray();
         var fmSounded = false;
 
-        // 3. Map noise onto the onboard SN76489 noise channel (using PSG tone 2 as clock when needed).
-        var noiseSounds = frames.Any(frame => NoiseAudible(frame.Noise));
+        // 2b. Place upgraded FM hi-hats and toms on spare FM channels (CH4 / CH5), never stealing melodic channels.
+        if (drumPlan is not null)
+        {
+            var hatChannel = toneCount < maxFmChannels ? toneCount : -1;
+            var tomChannel = toneCount + 1 < maxFmChannels
+                ? toneCount + 1
+                : (drumPlan.FmHatHits.Count == 0 ? hatChannel : -1);
+
+            if (hatChannel >= 0 && drumPlan.FmHatHits.Count > 0)
+            {
+                ScheduleFmHats(drumPlan.FmHatHits, hatChannel, timeline.TotalSamples, timeline.LoopSample, events, ref sequence);
+                fmDrumsSounded = true;
+            }
+
+            if (tomChannel >= 0 && drumPlan.FmTomHits.Count > 0)
+            {
+                ScheduleFmToms(drumPlan.FmTomHits, tomChannel, timeline.TotalSamples, timeline.LoopSample, events, ref sequence);
+                fmDrumsSounded = true;
+            }
+        }
+
+        // 3. Map noise (or passthrough non-percussive noise in kit mode) onto the onboard SN76489 noise channel.
+        var noiseSounds = drumPlan is null
+            ? frames.Any(frame => NoiseAudible(frame.Noise))
+            : frames.Where((frame, idx) => NoiseAudible(frame.Noise) && !drumPlan.NoiseUpgradedTick[idx]).Any();
         int? lastNoiseControl = null;
         int? lastNoiseAtten = null;
         int? lastTone2Period = null;
@@ -81,7 +135,7 @@ internal static class MdWriter
             if (noiseSounds)
             {
                 var noise = frame.Noise;
-                var audible = NoiseAudible(noise);
+                var audible = NoiseAudible(noise) && (drumPlan is null || !drumPlan.NoiseUpgradedTick[index]);
                 noiseSplit |= audible && noise.PanLeft != noise.PanRight;
                 UpdatePsgNoise(events, ref sequence, sample, noise, audible, ref lastNoiseControl, ref lastNoiseAtten, ref lastTone2Period, ref tone2Muted);
             }
@@ -157,7 +211,7 @@ internal static class MdWriter
         var result = new ChipWriteResult
         {
             Vgm = vgm,
-            Silent = !fmSounded && !noiseSounds && !hasDac,
+            Silent = !fmSounded && !noiseSounds && !hasDac && !fmDrumsSounded,
             RegisterWrites = writer.RegisterWrites,
         };
         result.Output["ticks"] = frames.Count;
@@ -168,9 +222,14 @@ internal static class MdWriter
             result.Sections["dac"] = new JsonObject
             {
                 ["bank_bytes"] = pcmBank.Count,
-                ["samples"] = dacEntries.Count,
+                ["samples"] = dacSamples,
                 ["hits"] = dacHits,
             };
+        }
+
+        if (drumPlan is not null)
+        {
+            result.Sections["md_drums"] = drumPlan.Stats.ToJson();
         }
 
         if (noiseSplit)
@@ -181,7 +240,8 @@ internal static class MdWriter
         }
 
         // Report missing sample ROM if the source triggered DPCM without any sample data.
-        if (!hasDac && frames.Any(frame => frame.Dmc is { Started: true, Sample.Length: > 1 } || frame.Dmc.DirectLevel != 0))
+        var romMissing = drumPlan is null ? !hasDac : !drumPlan.HasRomData;
+        if (romMissing && frames.Any(frame => frame.Dmc is { Started: true, Sample.Length: > 1 } || frame.Dmc.DirectLevel != 0))
         {
             result.Warnings.Add(new ConversionWarning(
                 WarningCodes.DpcmDropped,
@@ -479,24 +539,7 @@ internal static class MdWriter
                 continue;
             }
 
-            // Pick an integer VGM sample step in [4..15] (~11025..2940 Hz) so each DAC write + wait
-            // fits in a single compact 0x8n command byte with zero timing jitter.
-            var targetRate = Math.Clamp(decoded.RateHz, 2940.0, 11025.0);
-            var step = Math.Clamp((int)Math.Round(VgmLog.SampleRate / targetRate), 4, 15);
-            var dacRate = VgmLog.SampleRate / (double)step;
-            var length = Math.Max(1, (int)Math.Round(decoded.DurationSeconds * dacRate));
-            var offset = bank.Count;
-
-            var positions = Dsp.Linspace(0, decoded.Waveform.Length - 1, length);
-            for (var i = 0; i < length; i++)
-            {
-                var sampleVal = Dsp.Interpolate(decoded.Waveform, positions[i]);
-                bank.Add((byte)Math.Clamp((int)Math.Round((sampleVal * 127.0) + 128.0), 0, 255));
-            }
-
-            // Neutral center byte so the DAC returns to silence (0x80) at the end of a non-looping hit.
-            bank.Add(0x80);
-            entries[sampleRef] = new DacBankEntry(offset, length, step);
+            entries[sampleRef] = AppendDecodedToBank(bank, decoded);
         }
 
         return (bank, entries, hits);
@@ -547,29 +590,169 @@ internal static class MdWriter
                 continue;
             }
 
-            events.Add(MdEvent.Seek(startSample, sequence++, entry.Offset));
-            var t = startSample;
-            var pos = 0;
-            var centered = false;
-            while (t < endSample)
+            EmitDacTrigger(entry, startSample, endSample, looping, silencedEarly, events, ref sequence);
+        }
+    }
+
+    private static void EmitDacTrigger(
+        DacBankEntry entry,
+        int startSample,
+        int endSample,
+        bool looping,
+        bool silencedEarly,
+        List<MdEvent> events,
+        ref int sequence)
+    {
+        events.Add(MdEvent.Seek(startSample, sequence++, entry.Offset));
+        var t = startSample;
+        var pos = 0;
+        var centered = false;
+        while (t < endSample)
+        {
+            events.Add(MdEvent.Dac(t, sequence++));
+            pos++;
+            t += entry.Step;
+            if (pos >= entry.Length)
             {
-                events.Add(MdEvent.Dac(t, sequence++));
-                pos++;
-                t += entry.Step;
-                if (pos >= entry.Length)
+                if (looping && t < endSample)
                 {
-                    if (looping && t < endSample)
+                    events.Add(MdEvent.Seek(t, sequence++, entry.Offset));
+                    pos = 0;
+                }
+                else
+                {
+                    // Play the trailing neutral 0x80 byte to return the DAC to center.
+                    if (t < endSample)
                     {
-                        events.Add(MdEvent.Seek(t, sequence++, entry.Offset));
-                        pos = 0;
+                        events.Add(MdEvent.Dac(t, sequence++));
+                        centered = true;
                     }
-                    else
+
+                    break;
+                }
+            }
+        }
+
+        // If truncated early by a channel mute (not another sample starting immediately), reset DAC to center.
+        if (silencedEarly && !centered)
+        {
+            events.Add(MdEvent.Ym(endSample, sequence++, 0, 0x2A, 0x80));
+        }
+    }
+
+    private static (
+        List<byte> Bank,
+        Dictionary<(KitDacDrum Drum, DrumVelocity Velocity), DacBankEntry> KitEntries,
+        Dictionary<SampleRef, DacBankEntry> VerbatimEntries,
+        int SampleCount,
+        int Hits) BuildKitDacBank(MusicalTimeline timeline, MdDrumPlan plan)
+    {
+        var bank = new List<byte>();
+        var kitEntries = new Dictionary<(KitDacDrum, DrumVelocity), DacBankEntry>();
+        var verbatimEntries = new Dictionary<SampleRef, DacBankEntry>();
+        var rom = timeline.Log.DpcmRom;
+        var preDecoded = timeline.PcmSamples;
+        var hits = 0;
+
+        foreach (var trigger in plan.DacHits)
+        {
+            if (trigger.KitDrum is { } drum)
+            {
+                hits++;
+                var key = (drum, trigger.Velocity);
+                if (!kitEntries.ContainsKey(key))
+                {
+                    var pcm = MdDrumKit.SynthesizeDac(drum, trigger.Velocity);
+                    var offset = bank.Count;
+                    bank.AddRange(pcm);
+                    bank.Add(0x80); // neutral center tail
+                    kitEntries[key] = new DacBankEntry(offset, pcm.Length, MdDrumKit.DacStepSamples);
+                }
+            }
+            else if (trigger.VerbatimSample is { } sampleRef)
+            {
+                if (!verbatimEntries.TryGetValue(sampleRef, out var entry))
+                {
+                    var decoded = preDecoded is not null && preDecoded.TryGetValue(sampleRef, out var existing)
+                        ? existing
+                        : Dpcm.Decode(rom, sampleRef);
+                    if (decoded.Waveform.Length == 0)
                     {
-                        // Play the trailing neutral 0x80 byte to return the DAC to center.
-                        if (t < endSample)
+                        continue;
+                    }
+
+                    entry = AppendDecodedToBank(bank, decoded);
+                    verbatimEntries[sampleRef] = entry;
+                }
+
+                hits++;
+            }
+        }
+
+        return (bank, kitEntries, verbatimEntries, kitEntries.Count + verbatimEntries.Count, hits);
+    }
+
+    private static DacBankEntry AppendDecodedToBank(List<byte> bank, DecodedSample decoded)
+    {
+        var targetRate = Math.Clamp(decoded.RateHz, 2940.0, 11025.0);
+        var step = Math.Clamp((int)Math.Round(VgmLog.SampleRate / targetRate), 4, 15);
+        var dacRate = VgmLog.SampleRate / (double)step;
+        var length = Math.Max(1, (int)Math.Round(decoded.DurationSeconds * dacRate));
+        var offset = bank.Count;
+
+        var positions = Dsp.Linspace(0, decoded.Waveform.Length - 1, length);
+        for (var i = 0; i < length; i++)
+        {
+            var sampleVal = Dsp.Interpolate(decoded.Waveform, positions[i]);
+            bank.Add((byte)Math.Clamp((int)Math.Round((sampleVal * 127.0) + 128.0), 0, 255));
+        }
+
+        bank.Add(0x80);
+        return new DacBankEntry(offset, length, step);
+    }
+
+    private static void ScheduleKitDacPlayback(
+        MusicalTimeline timeline,
+        MdDrumPlan plan,
+        Dictionary<(KitDacDrum Drum, DrumVelocity Velocity), DacBankEntry> kitEntries,
+        Dictionary<SampleRef, DacBankEntry> verbatimEntries,
+        List<MdEvent> events,
+        ref int sequence)
+    {
+        var frames = timeline.Frames;
+        var triggers = plan.DacHits;
+
+        for (var i = 0; i < triggers.Count; i++)
+        {
+            var trigger = triggers[i];
+            DacBankEntry? entry = trigger.KitDrum is { } drum
+                ? kitEntries.GetValueOrDefault((drum, trigger.Velocity))
+                : trigger.VerbatimSample is { } sampleRef
+                    ? verbatimEntries.GetValueOrDefault(sampleRef)
+                    : null;
+            if (entry is null)
+            {
+                continue;
+            }
+
+            var startSample = trigger.StartSample;
+            var nextStartSample = i + 1 < triggers.Count ? triggers[i + 1].StartSample : timeline.TotalSamples;
+            var endSample = Math.Min(nextStartSample, timeline.TotalSamples);
+            var silencedEarly = false;
+
+            // Only verbatim DPCM samples obey explicit DMC channel silence; procedural drums ring out
+            // naturally until finished or choked by the next CH6 DAC trigger.
+            if (trigger.VerbatimSample is not null)
+            {
+                var nextFrameLimit = i + 1 < triggers.Count ? triggers[i + 1].FrameIndex : frames.Count;
+                for (var f = trigger.FrameIndex + 1; f < nextFrameLimit; f++)
+                {
+                    if (!frames[f].Dmc.Playing)
+                    {
+                        if (frames[f].Sample < endSample)
                         {
-                            events.Add(MdEvent.Dac(t, sequence++));
-                            centered = true;
+                            endSample = frames[f].Sample;
+                            silencedEarly = true;
                         }
 
                         break;
@@ -577,12 +760,217 @@ internal static class MdWriter
                 }
             }
 
-            // If truncated early by a channel mute (not another sample starting immediately), reset DAC to center.
-            if (silencedEarly && !centered)
+            if (endSample <= startSample)
             {
-                events.Add(MdEvent.Ym(endSample, sequence++, 0, 0x2A, 0x80));
+                continue;
+            }
+
+            EmitDacTrigger(entry, startSample, endSample, trigger.Looping, silencedEarly, events, ref sequence);
+        }
+    }
+
+    // Lead time (in 44.1 kHz VGM samples) between FM drum key-off and the next key-on.
+    // On real YM2612 silicon and cycle-accurate emulators (e.g. Nuked OPN2), key-on/off is latched
+    // once per FM output sample (~53.2 kHz), so a zero-delay off+on can be coalesced and skip the
+    // retrigger; 2 VGM samples (~45 us, >2 FM cycles) guarantees a clean envelope restart.
+    private const int FmKeyOffLeadSamples = 2;
+
+    private static void ScheduleFmHats(
+        List<FmHatTrigger> hits,
+        int channel,
+        int totalSamples,
+        int? loopSample,
+        List<MdEvent> events,
+        ref int sequence)
+    {
+        var port = channel < 3 ? 0 : 1;
+        var chOffset = channel % 3;
+        var keyCode = channel < 3 ? channel : channel + 1;
+
+        var initialized = false;
+        var crossedLoop = false;
+        var prevSample = -1;
+        var lastD1r = -1;
+        var lastTl = -1;
+        var lastPan = -1;
+
+        foreach (var hit in hits)
+        {
+            var sample = hit.StartSample;
+            var d1r = hit.IsOpen ? MdDrumKit.OpenHatDecay1Rate : MdDrumKit.ClosedHatDecay1Rate;
+            var tl = Ym2612.LinearToTotalLevel(Math.Clamp(hit.Amplitude, 0.05, 1.0) * MdDrumKit.HatMixGain);
+            var pan = (hit.PanLeft ? 0x80 : 0) | (hit.PanRight ? 0x40 : 0);
+            if (pan == 0)
+            {
+                pan = 0xC0;
+            }
+
+            var forceRefresh = loopSample is { } loop && !crossedLoop && sample >= loop;
+            if (forceRefresh)
+            {
+                crossedLoop = true;
+            }
+
+            if (!initialized)
+            {
+                // Metallic 4-op hi-hat / crash on Algorithm 2: (S1[FB=7] + (S2 -> S3)) -> S4.
+                // High inharmonic MUL ratios (13, 7, 11, 15) + max feedback create shimmering cymbal partials.
+                WriteOperator(events, ref sequence, sample, port, 0x00 + chOffset, mul: 13, tl: 4, ar: 31, d1r: 16, d2r: 10, sl: 15, rr: 14);
+                WriteOperator(events, ref sequence, sample, port, 0x08 + chOffset, mul: 7, tl: 8, ar: 31, d1r: 18, d2r: 10, sl: 15, rr: 14);
+                WriteOperator(events, ref sequence, sample, port, 0x04 + chOffset, mul: 11, tl: 8, ar: 31, d1r: 18, d2r: 10, sl: 15, rr: 14);
+                WriteOperator(events, ref sequence, sample, port, 0x0C + chOffset, mul: 15, tl: tl, ar: 31, d1r: d1r, d2r: 12, sl: 15, rr: 14);
+
+                events.Add(MdEvent.Ym(sample, sequence++, port, 0xB0 + chOffset, (7 << 3) | 0x02));
+                events.Add(MdEvent.Ym(sample, sequence++, port, 0xB4 + chOffset, pan));
+
+                var (fnum, block) = Ym2612.EncodeFrequency(MdDrumKit.HatBaseFrequencyHz, FmClock);
+                events.Add(MdEvent.Ym(sample, sequence++, port, 0xA4 + chOffset, ((block & 0x07) << 3) | ((fnum >> 8) & 0x07)));
+                events.Add(MdEvent.Ym(sample, sequence++, port, 0xA0 + chOffset, fnum & 0xFF));
+
+                initialized = true;
+                lastD1r = d1r;
+                lastTl = tl;
+                lastPan = pan;
+            }
+            else
+            {
+                var offSample = Math.Max(prevSample + 1, sample - FmKeyOffLeadSamples);
+                events.Add(MdEvent.Ym(Math.Min(offSample, sample), sequence++, 0, 0x28, keyCode));
+                if (forceRefresh || lastD1r != d1r)
+                {
+                    events.Add(MdEvent.Ym(sample, sequence++, port, 0x6C + chOffset, d1r & 0x1F));
+                    lastD1r = d1r;
+                }
+
+                if (forceRefresh || lastTl != tl)
+                {
+                    events.Add(MdEvent.Ym(sample, sequence++, port, 0x4C + chOffset, tl & 0x7F));
+                    lastTl = tl;
+                }
+
+                if (forceRefresh || lastPan != pan)
+                {
+                    events.Add(MdEvent.Ym(sample, sequence++, port, 0xB4 + chOffset, pan));
+                    lastPan = pan;
+                }
+            }
+
+            // Key-on all 4 operators (S1..S4).
+            events.Add(MdEvent.Ym(sample, sequence++, 0, 0x28, 0xF0 | keyCode));
+            prevSample = sample;
+        }
+
+        // Release the channel just before the loop wraps so the first post-loop hit always sees a key-off edge.
+        if (initialized && loopSample is not null && totalSamples - prevSample > FmKeyOffLeadSamples)
+        {
+            events.Add(MdEvent.Ym(totalSamples - FmKeyOffLeadSamples, sequence++, 0, 0x28, keyCode));
+        }
+    }
+
+    private static void ScheduleFmToms(
+        List<FmTomTrigger> hits,
+        int channel,
+        int totalSamples,
+        int? loopSample,
+        List<MdEvent> events,
+        ref int sequence)
+    {
+        var port = channel < 3 ? 0 : 1;
+        var chOffset = channel % 3;
+        var keyCode = channel < 3 ? channel : channel + 1;
+
+        var initialized = false;
+        var crossedLoop = false;
+        var prevSample = -1;
+        var lastTl = -1;
+
+        for (var i = 0; i < hits.Count; i++)
+        {
+            var hit = hits[i];
+            var sample = hit.StartSample;
+            var nextStart = i + 1 < hits.Count ? hits[i + 1].StartSample : totalSamples;
+            var tl = Ym2612.LinearToTotalLevel(Math.Clamp(hit.Amplitude, 0.1, 1.0) * MdDrumKit.TomMixGain);
+
+            var forceRefresh = loopSample is { } loop && !crossedLoop && sample >= loop;
+            if (forceRefresh)
+            {
+                crossedLoop = true;
+            }
+
+            if (!initialized)
+            {
+                // Pitched FM tom on Algorithm 2: fast skin-slap modulators (S1, S2->S3) + resonant carrier S4.
+                WriteOperator(events, ref sequence, sample, port, 0x00 + chOffset, mul: 1, tl: 22, ar: 31, d1r: 22, d2r: 12, sl: 15, rr: 14);
+                WriteOperator(events, ref sequence, sample, port, 0x08 + chOffset, mul: 3, tl: 34, ar: 31, d1r: 26, d2r: 14, sl: 15, rr: 14);
+                WriteOperator(events, ref sequence, sample, port, 0x04 + chOffset, mul: 1, tl: 28, ar: 31, d1r: 24, d2r: 14, sl: 15, rr: 14);
+                WriteOperator(events, ref sequence, sample, port, 0x0C + chOffset, mul: 1, tl: tl, ar: 31, d1r: 17, d2r: 12, sl: 15, rr: 12);
+
+                events.Add(MdEvent.Ym(sample, sequence++, port, 0xB0 + chOffset, (3 << 3) | 0x02));
+                events.Add(MdEvent.Ym(sample, sequence++, port, 0xB4 + chOffset, 0xC0));
+
+                initialized = true;
+                lastTl = tl;
+            }
+            else
+            {
+                var offSample = Math.Max(prevSample + 1, sample - FmKeyOffLeadSamples);
+                events.Add(MdEvent.Ym(Math.Min(offSample, sample), sequence++, 0, 0x28, keyCode));
+                if (forceRefresh || lastTl != tl)
+                {
+                    events.Add(MdEvent.Ym(sample, sequence++, port, 0x4C + chOffset, tl & 0x7F));
+                    lastTl = tl;
+                }
+            }
+
+            var (attackFnum, attackBlock) = Ym2612.EncodeFrequency(hit.FrequencyHz * MdDrumKit.TomPitchSteps[0].PitchRatio, FmClock);
+            events.Add(MdEvent.Ym(sample, sequence++, port, 0xA4 + chOffset, ((attackBlock & 0x07) << 3) | ((attackFnum >> 8) & 0x07)));
+            events.Add(MdEvent.Ym(sample, sequence++, port, 0xA0 + chOffset, attackFnum & 0xFF));
+            events.Add(MdEvent.Ym(sample, sequence++, 0, 0x28, 0xF0 | keyCode));
+            prevSample = sample;
+
+            // Pitch-drop steps settle smoothly onto the tom's measured fundamental pitch.
+            for (var step = 1; step < MdDrumKit.TomPitchSteps.Length; step++)
+            {
+                var (offsetSamples, ratio) = MdDrumKit.TomPitchSteps[step];
+                var stepSample = sample + offsetSamples;
+                if (stepSample >= nextStart - FmKeyOffLeadSamples || stepSample >= totalSamples - FmKeyOffLeadSamples)
+                {
+                    break;
+                }
+
+                var (fnum, block) = Ym2612.EncodeFrequency(hit.FrequencyHz * ratio, FmClock);
+                events.Add(MdEvent.Ym(stepSample, sequence++, port, 0xA4 + chOffset, ((block & 0x07) << 3) | ((fnum >> 8) & 0x07)));
+                events.Add(MdEvent.Ym(stepSample, sequence++, port, 0xA0 + chOffset, fnum & 0xFF));
             }
         }
+
+        if (initialized && loopSample is not null && totalSamples - prevSample > FmKeyOffLeadSamples)
+        {
+            events.Add(MdEvent.Ym(totalSamples - FmKeyOffLeadSamples, sequence++, 0, 0x28, keyCode));
+        }
+    }
+
+    private static void WriteOperator(
+        List<MdEvent> events,
+        ref int sequence,
+        int sample,
+        int port,
+        int regOff,
+        int mul,
+        int tl,
+        int ar,
+        int d1r,
+        int d2r,
+        int sl,
+        int rr)
+    {
+        events.Add(MdEvent.Ym(sample, sequence++, port, 0x30 + regOff, mul & 0x0F));
+        events.Add(MdEvent.Ym(sample, sequence++, port, 0x40 + regOff, tl & 0x7F));
+        events.Add(MdEvent.Ym(sample, sequence++, port, 0x50 + regOff, ar & 0x1F));
+        events.Add(MdEvent.Ym(sample, sequence++, port, 0x60 + regOff, d1r & 0x1F));
+        events.Add(MdEvent.Ym(sample, sequence++, port, 0x70 + regOff, d2r & 0x1F));
+        events.Add(MdEvent.Ym(sample, sequence++, port, 0x80 + regOff, ((sl & 0x0F) << 4) | (rr & 0x0F)));
+        events.Add(MdEvent.Ym(sample, sequence++, port, 0x90 + regOff, 0x00));
     }
 
     private readonly record struct FmPatch(int Feedback, int ModMul, int ModTl);

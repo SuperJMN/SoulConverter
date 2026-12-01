@@ -44,8 +44,11 @@ internal interface IChipFormat
     /// <summary>
     /// Renders a log of this chip to mono 44100 Hz samples, with each voice's frequency per tick.
     /// <paramref name="timeline"/> is the log already read on that tick grid, when there is one.
+    /// When <paramref name="directTones"/> is true, multi-voice chips report their first three
+    /// tonal channels directly without polyphony reduction (e.g. a converted Mega Drive target
+    /// whose spare FM channels carry upgraded percussion).
     /// </summary>
-    RenderedAudio Render(VgmLog log, MusicalTimeline? timeline, double tickHz);
+    RenderedAudio Render(VgmLog log, MusicalTimeline? timeline, double tickHz, bool directTones = false);
 }
 
 /// <summary>A render and, per voice name, the frequency it plays on each tick (0 when silent).</summary>

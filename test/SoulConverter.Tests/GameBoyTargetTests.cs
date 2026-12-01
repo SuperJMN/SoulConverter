@@ -6,7 +6,7 @@ namespace SoulConverter.Tests;
 /// <summary>What a log becomes on the Game Boy DMG, including what happens to the NES sample channel.</summary>
 public sealed class GameBoyTargetTests
 {
-    private const int NR10 = 0x00, NR30 = 0x0A, NR32 = 0x0C, NR34 = 0x0E;
+    private const int NR10 = 0x00, NR12 = 0x02, NR14 = 0x04, NR30 = 0x0A, NR32 = 0x0C, NR34 = 0x0E, NR42 = 0x11, NR44 = 0x13;
 
     public static TheoryData<string, DpcmStrategy> SongsAndStrategies()
     {
@@ -89,8 +89,265 @@ public sealed class GameBoyTargetTests
             TestVgm.Nes([(0x4015, 0x01), (0x4000, 0x83), (0x4002, 0xFD), (0x4003, 0x08)], [], [], [], [], []),
             new ConversionOptions { VolumeMode = VolumeMode.Envelope });
 
-        var volumeWrites = TestVgm.Writes(result.Vgm).Where(write => write.Register == 0x02 && write.Value != 0).Select(write => write.Value);
+        var volumeWrites = TestVgm.Writes(result.Vgm).Where(write => write.Register == NR12 && write.Value != 0).Select(write => write.Value);
         Assert.Equal([0xF1], volumeWrites);
+    }
+
+    [Fact]
+    public void Software_fading_nes_square_fits_a_single_hardware_envelope_without_mid_note_retriggers()
+    {
+        // Software volume table (const=1) descending 10..2 across 9 frames with no mid-note $4003 writes.
+        var frames = new (int, int)[][]
+        {
+            [(0x4015, 0x01), (0x4000, 0x9A), (0x4002, 0xFD), (0x4003, 0x08)],
+            [(0x4000, 0x99)],
+            [(0x4000, 0x98)],
+            [(0x4000, 0x97)],
+            [(0x4000, 0x96)],
+            [(0x4000, 0x95)],
+            [(0x4000, 0x94)],
+            [(0x4000, 0x93)],
+            [(0x4000, 0x92)],
+        };
+
+        // Default VolumeMode is Envelope.
+        var result = ToGameBoy(TestVgm.Nes(frames));
+
+        Assert.Equal("envelope", result.Report["settings"]!["volume_mode"]!.GetValue<string>());
+        var writes = TestVgm.Writes(result.Vgm);
+        Assert.Single(writes, write => write.Register == NR14 && (write.Value & 0x80) != 0);
+
+        var nr12 = writes.Single(write => write.Register == NR12 && write.Value != 0).Value;
+        Assert.Equal(0, nr12 & 0x08); // downward envelope
+        Assert.True((nr12 & 0x07) > 0, $"expected non-zero fitted pace, got NR12=0x{nr12:X2}");
+
+        var decoded = DecodeDmgEnvelopeVolumes(result.Vgm, channel: 0);
+        int[] expected = [10, 9, 8, 7, 6, 5, 4, 3, 2];
+        Assert.Equal(expected.Length, decoded.Length);
+        Assert.All(expected.Zip(decoded), pair => Assert.InRange(pair.Second, pair.First - 1, pair.First + 1));
+    }
+
+    [Fact]
+    public void Short_attack_swell_then_software_decay_fits_one_envelope_without_retriggering()
+    {
+        // Classic NES driver swell-then-decay curve: [8, 9, 10, 10, 9, 8, 7, 5, 4, 3].
+        int[] volumes = [8, 9, 10, 10, 9, 8, 7, 5, 4, 3];
+        var frames = new (int, int)[volumes.Length][];
+        frames[0] = [(0x4015, 0x01), (0x4000, 0x90 | volumes[0]), (0x4002, 0xFD), (0x4003, 0x08)];
+        for (var index = 1; index < volumes.Length; index++)
+        {
+            frames[index] = [(0x4000, 0x90 | volumes[index])];
+        }
+
+        var result = ToGameBoy(TestVgm.Nes(frames));
+
+        var writes = TestVgm.Writes(result.Vgm);
+        Assert.Single(writes, write => write.Register == NR14 && (write.Value & 0x80) != 0);
+
+        var decoded = DecodeDmgEnvelopeVolumes(result.Vgm, channel: 0);
+        Assert.Equal(volumes.Length, decoded.Length);
+        Assert.All(volumes.Zip(decoded), pair => Assert.InRange(pair.Second, pair.First - 2, pair.First + 2));
+    }
+
+    [Fact]
+    public void Sn76489_fading_tone_fits_a_hardware_envelope_without_mid_note_retriggers()
+    {
+        // Tone 0 at 440 Hz (period 254 = 0x0FE) fading by 2 dB per frame over 8 frames.
+        var frames = new int[][]
+        {
+            [0x8E, 0x0F, 0x90],
+            [0x91],
+            [0x92],
+            [0x93],
+            [0x94],
+            [0x95],
+            [0x96],
+            [0x97],
+        };
+
+        var result = ToGameBoy(TestVgm.Sn(frames));
+
+        var writes = TestVgm.Writes(result.Vgm);
+        Assert.Single(writes, write => write.Register == NR14 && (write.Value & 0x80) != 0);
+
+        var nr12 = writes.Single(write => write.Register == NR12 && write.Value != 0).Value;
+        Assert.Equal(0, nr12 & 0x08);
+        Assert.True((nr12 & 0x07) > 0, $"expected non-zero fitted pace, got NR12=0x{nr12:X2}");
+
+        var decoded = DecodeDmgEnvelopeVolumes(result.Vgm, channel: 0);
+        Assert.True(decoded[0] >= 12, $"initial volume {decoded[0]}");
+        Assert.True(decoded[^1] < decoded[0] - 4, $"tail volume {decoded[^1]} should decay well below {decoded[0]}");
+    }
+
+    [Fact]
+    public void Mega_drive_fm_decaying_note_fits_a_single_hardware_envelope_without_mid_note_retriggers()
+    {
+        // YM2612 FM channel 0 (Alg 0, OP4 carrier) with instant attack (AR=31) and steady decay
+        // (D1R=14, SL=15) held for 14 frames so the FM ADSR decays smoothly.
+        var frame0 = new List<byte>();
+        frame0.AddRange(TestVgm.Ym(0, 0xB0, 0x00)); // Alg 0: OP4 sole carrier
+        frame0.AddRange(TestVgm.Ym(0, 0xB4, 0xC0)); // L+R
+        foreach (var off in new[] { 0x00, 0x04, 0x08, 0x0C })
+        {
+            frame0.AddRange(TestVgm.Ym(0, 0x30 + off, 0x01)); // MUL = 1
+            frame0.AddRange(TestVgm.Ym(0, 0x40 + off, 0x7F)); // TL = 127 (silent)
+            frame0.AddRange(TestVgm.Ym(0, 0x50 + off, 0x1F)); // AR = 31 (instant)
+            frame0.AddRange(TestVgm.Ym(0, 0x60 + off, 0x0E)); // D1R = 14 (smooth audible decay)
+            frame0.AddRange(TestVgm.Ym(0, 0x70 + off, 0x00)); // D2R = 0
+            frame0.AddRange(TestVgm.Ym(0, 0x80 + off, 0xFF)); // SL = 15, RR = 15
+        }
+
+        // 440 Hz on YM2612: block 4, fnum 1211 (0x4BB).
+        frame0.AddRange(TestVgm.Ym(0, 0x4C, 0x00)); // OP4 TL = 0 (full volume)
+        frame0.AddRange(TestVgm.Ym(0, 0xA4, (4 << 3) | (0x4BB >> 8)));
+        frame0.AddRange(TestVgm.Ym(0, 0xA0, 0x4BB & 0xFF));
+        frame0.AddRange(TestVgm.Ym(0, 0x28, 0x80)); // Key-on OP4, ch 0
+
+        var frames = Enumerable.Repeat(Array.Empty<byte>(), 14).ToArray();
+        frames[0] = [.. frame0];
+
+        var result = ToGameBoy(TestVgm.Md(frames));
+
+        var writes = TestVgm.Writes(result.Vgm);
+        Assert.Single(writes, write => write.Register == NR14 && (write.Value & 0x80) != 0);
+
+        var nr12 = writes.Single(write => write.Register == NR12 && write.Value != 0).Value;
+        Assert.Equal(0, nr12 & 0x08);
+        Assert.True((nr12 & 0x07) > 0, $"expected non-zero fitted FM pace, got NR12=0x{nr12:X2}");
+
+        var decoded = DecodeDmgEnvelopeVolumes(result.Vgm, channel: 0);
+        Assert.True(decoded[0] >= 12, $"initial FM volume {decoded[0]}");
+        Assert.True(decoded[^1] < decoded[0] - 4, $"tail FM volume {decoded[^1]} should decay well below {decoded[0]}");
+    }
+
+    [Fact]
+    public void Held_note_with_a_sharp_reattack_reanchors_and_stays_audible()
+    {
+        // Continuous NES square with no silence and no $4003 retrigger: decays 12..2 then re-attacks 12..2.
+        int[] volumes = [12, 10, 8, 6, 4, 2, 12, 10, 8, 6, 4, 2];
+        var frames = new (int, int)[volumes.Length][];
+        frames[0] = [(0x4015, 0x01), (0x4000, 0x90 | volumes[0]), (0x4002, 0xFD), (0x4003, 0x08)];
+        for (var index = 1; index < volumes.Length; index++)
+        {
+            frames[index] = [(0x4000, 0x90 | volumes[index])];
+        }
+
+        var result = ToGameBoy(TestVgm.Nes(frames));
+
+        var triggers = TestVgm.Writes(result.Vgm).Count(write => write.Register == NR14 && (write.Value & 0x80) != 0);
+        Assert.Equal(2, triggers);
+
+        var decoded = DecodeDmgEnvelopeVolumes(result.Vgm, channel: 0);
+        Assert.True(decoded[6] >= 9, $"expected re-anchored attack at frame 6 to be loud, got {decoded[6]}");
+        Assert.True(decoded[11] > 0, $"expected second decay tail to remain audible, got {decoded[11]}");
+    }
+
+    [Fact]
+    public void Software_fading_noise_fits_a_single_hardware_envelope_without_mid_note_retriggers()
+    {
+        int[] volumes = [12, 11, 10, 9, 8, 7, 6, 5];
+        var frames = new (int, int)[volumes.Length][];
+        frames[0] = [(0x4015, 0x08), (0x400C, 0x30 | volumes[0]), (0x400E, 0x04), (0x400F, 0xF8)];
+        for (var index = 1; index < volumes.Length; index++)
+        {
+            frames[index] = [(0x400C, 0x30 | volumes[index])];
+        }
+
+        var result = ToGameBoy(TestVgm.Nes(frames));
+
+        var writes = TestVgm.Writes(result.Vgm);
+        Assert.Single(writes, write => write.Register == NR44 && (write.Value & 0x80) != 0);
+
+        var nr42 = writes.Single(write => write.Register == NR42 && write.Value != 0).Value;
+        Assert.Equal(0, nr42 & 0x08);
+        Assert.True((nr42 & 0x07) > 0, $"expected non-zero fitted noise pace, got NR42=0x{nr42:X2}");
+
+        var decoded = DecodeDmgEnvelopeVolumes(result.Vgm, channel: 3);
+        Assert.Equal(volumes.Length, decoded.Length);
+        Assert.All(volumes.Zip(decoded), pair => Assert.InRange(pair.Second, pair.First - 1, pair.First + 1));
+    }
+
+    [Fact]
+    public void Software_fading_nes_square_fits_a_single_envelope_at_higher_tick_rates()
+    {
+        int[] volumes = [10, 9, 8, 7, 6, 5, 4, 3, 2];
+        var frames = new (int, int)[volumes.Length][];
+        frames[0] = [(0x4015, 0x01), (0x4000, 0x90 | volumes[0]), (0x4002, 0xFD), (0x4003, 0x08)];
+        for (var index = 1; index < volumes.Length; index++)
+        {
+            frames[index] = [(0x4000, 0x90 | volumes[index])];
+        }
+
+        var result = ToGameBoy(TestVgm.Nes(frames), new ConversionOptions { TickHz = 120 });
+
+        var writes = TestVgm.Writes(result.Vgm);
+        Assert.Single(writes, write => write.Register == NR14 && (write.Value & 0x80) != 0);
+
+        var nr12 = writes.Single(write => write.Register == NR12 && write.Value != 0).Value;
+        Assert.Equal(0, nr12 & 0x08);
+        Assert.True((nr12 & 0x07) > 0, $"expected non-zero fitted pace at 120 Hz, got NR12=0x{nr12:X2}");
+
+        var decoded = DecodeDmgEnvelopeVolumes(result.Vgm, channel: 0);
+        Assert.Equal(volumes.Length, decoded.Length);
+        Assert.All(volumes.Zip(decoded), pair => Assert.InRange(pair.Second, pair.First - 1, pair.First + 1));
+    }
+
+    [Fact]
+    public void Envelope_mode_restores_a_fitted_envelope_after_dpcm_borrows_the_channel()
+    {
+        // High-pitched software-fading pulse 1 note cut mid-note by a DPCM kick while the other
+        // channels are busy so the allocator borrows CH1 (the swept square) and hands it back.
+        var kick = TestVgm.NesDmcBlocks(DemoSongs.DrumKit()).Single(block => block.Address == 0xC000).Payload;
+        int[] volumes = [14, 14, 13, 13, 12, 12, 11, 11, 10, 10, 9, 9, 8, 8, 7, 7, 6, 6, 5, 5];
+        var frames = volumes.Select(volume => new (int Address, int Value)[] { (0x4000, 0x90 | volume) }).ToArray();
+        frames[0] =
+        [
+            (0x4015, 0x0F),
+            (0x4000, 0x90 | volumes[0]), (0x4002, 0x7E), (0x4003, 0x08), // Pulse 1: fading 880 Hz
+            (0x4004, 0xBF), (0x4006, 0x5E), (0x4007, 0x08),              // Pulse 2: steady loud high tone
+            (0x4008, 0xFF), (0x400A, 0x3E), (0x400B, 0x08),              // Triangle: steady high tone
+            (0x400C, 0x3F), (0x400E, 0x04), (0x400F, 0xF8),              // Noise: steady loud noise
+        ];
+        frames[4] = [.. frames[4], (0x4010, 0x0F), (0x4012, 0x00), (0x4013, (kick.Length - 1) / 16), (0x4015, 0x1F)];
+
+        var result = ToGameBoy(NesWithSample(kick, frames), new ConversionOptions { Dpcm = DpcmStrategy.Full });
+
+        Assert.True(Dpcm(result)["per_host"]!["ch1"]?.GetValue<int>() > 0, $"expected CH1 to be borrowed, got {Dpcm(result).ToJsonString()}");
+        var writes = TestVgm.Writes(result.Vgm);
+        var restoreSample = writes.Last(write => write.Register == NR10 && write.Value == 0x00).Sample;
+        Assert.True(restoreSample > 0, "expected NR10 to be cleared when returning CH1 after borrow");
+
+        var resumedNr12 = writes.Where(write => write.Sample >= restoreSample && write.Register == NR12 && write.Value != 0).Select(write => write.Value).Single();
+        Assert.Equal(0, resumedNr12 & 0x08);
+        Assert.True((resumedNr12 & 0x07) > 0, $"expected non-zero fitted pace on resumed CH1, got NR12=0x{resumedNr12:X2}");
+        Assert.Single(writes, write => write.Sample >= restoreSample && write.Register == NR14 && (write.Value & 0x80) != 0);
+
+        var decoded = DecodeDmgEnvelopeVolumes(result.Vgm, channel: 0);
+        Assert.InRange(decoded[^1], 4, 6);
+    }
+
+    [Fact]
+    public void Retrigger_mode_still_retriggers_on_every_volume_step_when_explicitly_requested()
+    {
+        var frames = new (int, int)[][]
+        {
+            [(0x4015, 0x01), (0x4000, 0x9A), (0x4002, 0xFD), (0x4003, 0x08)],
+            [(0x4000, 0x99)],
+            [(0x4000, 0x98)],
+            [(0x4000, 0x97)],
+            [(0x4000, 0x96)],
+            [(0x4000, 0x95)],
+            [(0x4000, 0x94)],
+            [(0x4000, 0x93)],
+            [(0x4000, 0x92)],
+        };
+
+        var result = ToGameBoy(TestVgm.Nes(frames), new ConversionOptions { VolumeMode = VolumeMode.Retrigger });
+
+        Assert.Equal("retrigger", result.Report["settings"]!["volume_mode"]!.GetValue<string>());
+        var writes = TestVgm.Writes(result.Vgm);
+        Assert.Equal(9, writes.Count(write => write.Register == NR14 && (write.Value & 0x80) != 0));
+        Assert.Equal([0xA0, 0x90, 0x80, 0x70, 0x60, 0x50, 0x40, 0x30, 0x20], writes.Where(write => write.Register == NR12 && write.Value != 0).Select(write => write.Value));
     }
 
     [Fact]
@@ -241,6 +498,63 @@ public sealed class GameBoyTargetTests
         "drum-kit" => DemoSongs.DrumKit(),
         _ => DemoSongs.SampledBass(),
     };
+
+    // Independent 64 Hz DMG envelope decoder on the 60 Hz frame grid, reading only the emitted VGM bytes.
+    private static int[] DecodeDmgEnvelopeVolumes(byte[] vgm, int channel)
+    {
+        const double EnvelopePeriodSamples = 44100.0 / 64.0;
+        var volumeRegister = channel switch { 0 => NR12, 1 => 0x07, _ => NR42 };
+        var triggerRegister = channel switch { 0 => NR14, 1 => 0x09, _ => NR44 };
+
+        var writes = TestVgm.Writes(vgm);
+        var frameCount = Math.Max(1, (int)Math.Ceiling(TestVgm.TotalSamples(vgm) / (double)TestVgm.FrameSamples));
+        var volumes = new int[frameCount];
+        var writeIndex = 0;
+        var nextClock = EnvelopePeriodSamples;
+        var nrx2 = 0;
+        var enabled = false;
+        var volume = 0;
+        var increase = false;
+        var pace = 0;
+        var timer = 0;
+
+        for (var frame = 0; frame < frameCount; frame++)
+        {
+            var sample = frame * TestVgm.FrameSamples;
+            while ((int)Math.Round(nextClock) <= sample)
+            {
+                if (enabled && pace > 0 && --timer <= 0)
+                {
+                    timer = pace;
+                    volume = Math.Clamp(volume + (increase ? 1 : -1), 0, 15);
+                }
+
+                nextClock += EnvelopePeriodSamples;
+            }
+
+            while (writeIndex < writes.Count && writes[writeIndex].Sample <= sample)
+            {
+                var write = writes[writeIndex++];
+                if (write.Register == volumeRegister)
+                {
+                    nrx2 = write.Value;
+                    enabled &= (nrx2 & 0xF8) != 0;
+                }
+                else if (write.Register == triggerRegister && (write.Value & 0x80) != 0)
+                {
+                    enabled = (nrx2 & 0xF8) != 0;
+                    volume = nrx2 >> 4;
+                    increase = (nrx2 & 0x08) != 0;
+                    pace = nrx2 & 0x07;
+                    timer = pace;
+                }
+            }
+
+            volumes[frame] = enabled ? volume : 0;
+        }
+
+        return volumes;
+    }
 
     // A 2A03 log with sample data at $C000, as a 0xC2 data block ahead of the first frame.
     private static byte[] NesWithSample(byte[] rom, params (int Address, int Value)[][] frames)

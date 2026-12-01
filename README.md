@@ -118,8 +118,8 @@ Desde el repositorio, sin instalar nada: `dotnet run --project src/SoulConverter
 |---|---|
 | `--to auto\|nes\|gb\|sms\|md` | chip de destino (`md` admite los alias `genesis` y `ym2612`). `auto` (por defecto) lleva un log de NES al Game Boy y uno de Game Boy a la NES; los logs de SN76489 y Mega Drive necesitan que indiques destino. |
 | `--tick-hz N` | resolución de la rejilla de conversión (60 Hz por defecto, de 1 a 1000). Súbelo si el tema usa arpegios rápidos. |
-| `--volume-mode retrigger` | (por defecto, destino Game Boy) volumen fijo por tick igual al del origen, re-disparando el canal cada vez que cambia. Sigue la dinámica con precisión, a costa de más bytes. |
-| `--volume-mode envelope` | traslada la envolvente del origen a la unidad de envolvente del Game Boy una sola vez por nota. Sale más pequeño y no chasquea. |
+| `--volume-mode envelope` | (por defecto, destino Game Boy) ajusta la unidad de envolvente por hardware del Game Boy (64 Hz) a la curva de volumen de cada nota —incluidos los *fades* por software de NES, SN76489 y Mega Drive— con un único disparo por nota (re-anclando sólo si la curva diverge mucho). Suena limpio, sin zumbido a 60 Hz, y ocupa menos. |
+| `--volume-mode retrigger` | volumen fijo por tick igual al del origen, re-disparando el canal cada vez que cambia. Sigue la dinámica tick a tick, a costa de más bytes y cortes de fase en notas con *fade*. |
 | `--no-transpose` | recorta las notas por debajo del rango del destino en vez de subirlas una octava. |
 | `--report DIR` | escribe un JSON por fichero con todas las métricas. |
 | `--wav` | escribe el render del origen y el del destino para comparar de oído. |
@@ -161,7 +161,11 @@ con un triángulo de 32 pasos en wave RAM si viene de la NES y una cuadrada si
 viene del SN76489. El ruido toma el vecino más cercano sobre la rejilla
 `(shift, divisor)`. El sweep del hardware del Game Boy se deja desactivado
 (`NR10 = 0x00`) salvo cuando lo pide una receta de percusión, y se limpia siempre
-al devolver el canal.
+al devolver el canal. Por defecto (`--volume-mode envelope`), CH1, CH2 y CH4
+ajustan una envolvente hardware de 64 Hz (`NR12`/`NR22`/`NR42`) a la trayectoria
+de volumen de cada nota —aunque el origen haga el *fade* por software—, evitando
+los re-disparos a 60 Hz y re-anclando sólo ante re-ataques o divergencias
+fuertes.
 
 ### Hacia la NES
 

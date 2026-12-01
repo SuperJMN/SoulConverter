@@ -176,6 +176,10 @@ internal static class DmgWriter
         var noise = new NoiseChannel();
         var envelopeMode = options.VolumeMode == VolumeMode.Envelope;
         var transpose = options.TransposeOutOfRange;
+        var clockCounts = envelopeMode ? EnvelopeFitter.BuildClockCounts(timeline.Frames) : [];
+        var ch1Samples = envelopeMode ? ExtractSamples(timeline.Frames, plan, Host.Ch1, frame => ToEnvelopeSample(frame.Tone1)) : [];
+        var ch2Samples = envelopeMode ? ExtractSamples(timeline.Frames, plan, Host.Ch2, frame => ToEnvelopeSample(frame.Tone2)) : [];
+        var ch4Samples = envelopeMode ? ExtractSamples(timeline.Frames, plan, Host.Ch4, frame => ToEnvelopeSample(frame.Noise)) : [];
 
         var ticks = new List<List<(int Register, int Value)>>(timeline.Frames.Count);
         for (var index = 0; index < timeline.Frames.Count; index++)
@@ -225,12 +229,12 @@ internal static class DmgWriter
 
             if (plan is null || !plan.IsBorrowed(Host.Ch1, index))
             {
-                squares[0].Update(frame.Tone1, registers, stats, envelopeMode, transpose);
+                squares[0].Update(frame.Tone1, index, ch1Samples, clockCounts, timeline.TickHz, registers, stats, envelopeMode, transpose);
             }
 
             if (plan is null || !plan.IsBorrowed(Host.Ch2, index))
             {
-                squares[1].Update(frame.Tone2, registers, stats, envelopeMode, transpose);
+                squares[1].Update(frame.Tone2, index, ch2Samples, clockCounts, timeline.TickHz, registers, stats, envelopeMode, transpose);
             }
 
             if (plan is null || !plan.IsBorrowed(Host.Ch3, index))
@@ -240,7 +244,7 @@ internal static class DmgWriter
 
             if (plan is null || !plan.IsBorrowed(Host.Ch4, index))
             {
-                noise.Update(frame.Noise, registers, stats, envelopeMode);
+                noise.Update(frame.Noise, index, ch4Samples, clockCounts, timeline.TickHz, registers, stats, envelopeMode);
             }
 
             if (plan is not null)
@@ -313,12 +317,90 @@ internal static class DmgWriter
         }
     }
 
-    // The closest Game Boy envelope step (1/64 s units) to a NES step ((V+1)/240 s).
-    private static int GbEnvelopePeriod(int sourcePeriod) => Math.Clamp((int)Math.Round(64.0 * (sourcePeriod + 1) / 240.0), 1, 7);
+    private static EnvelopeSample[] ExtractSamples(
+        IReadOnlyList<MusicalFrame> frames,
+        AllocationPlan? plan,
+        Host host,
+        Func<MusicalFrame, EnvelopeSample> select)
+    {
+        var samples = new EnvelopeSample[frames.Count];
+        for (var index = 0; index < frames.Count; index++)
+        {
+            if (plan is not null && plan.IsBorrowed(host, index))
+            {
+                continue;
+            }
 
-    // NRx2 for a note-on, mapping the source's envelope onto the GB envelope unit.
-    private static int EnvelopeByte(bool constantVolume, int volume, int envelopePeriod) =>
-        constantVolume ? volume << 4 : (15 << 4) | GbEnvelopePeriod(envelopePeriod);
+            samples[index] = select(frames[index]);
+        }
+
+        return samples;
+    }
+
+    private static EnvelopeSample ToEnvelopeSample(ToneVoice voice) => new(
+        voice.Playing,
+        voice.Amplitude is { } amplitude ? Math.Clamp(amplitude * 15.0, 0.0, 15.0) : voice.Volume,
+        voice.Retriggered,
+        voice.ConstantVolume,
+        voice.EnvelopePeriod);
+
+    private static EnvelopeSample ToEnvelopeSample(NoiseVoice voice) => new(
+        voice.Playing,
+        voice.Amplitude is { } amplitude ? Math.Clamp(amplitude * 15.0, 0.0, 15.0) : voice.Volume,
+        voice.Retriggered,
+        voice.ConstantVolume,
+        voice.EnvelopePeriod);
+
+    private sealed class EnvelopeTracker
+    {
+        private FittedEnvelope active;
+        private int anchorTick;
+        private double peak;
+        private double trough;
+        private double previous;
+
+        public bool Update(
+            bool noteOn,
+            int tick,
+            ReadOnlySpan<EnvelopeSample> samples,
+            ReadOnlySpan<int> clockCounts,
+            double tickHz,
+            int nrx2,
+            RegisterFile registers)
+        {
+            var target = samples[tick].TargetVolume;
+            var reanchor = false;
+            if (!noteOn)
+            {
+                var hardwareVolume = active.VolumeAfterClocks(clockCounts[tick] - clockCounts[anchorTick]);
+                reanchor = EnvelopeFitter.NeedsReanchor(hardwareVolume, target, previous, peak, trough);
+            }
+
+            if (noteOn || reanchor)
+            {
+                active = EnvelopeFitter.Fit(samples, clockCounts, tick, tickHz);
+                anchorTick = tick;
+                peak = target;
+                trough = target;
+                previous = target;
+                registers.Set(nrx2, active.RegisterByte);
+                return true;
+            }
+
+            if (target > peak)
+            {
+                peak = target;
+                trough = target;
+            }
+            else if (target < trough)
+            {
+                trough = target;
+            }
+
+            previous = target;
+            return false;
+        }
+    }
 
     private sealed class MappingStats
     {
@@ -378,9 +460,20 @@ internal static class DmgWriter
 
     private sealed class SquareChannel(int channel, int nrx1, int nrx2, int nrx3, int nrx4)
     {
+        private readonly EnvelopeTracker envelope = new();
+
         public bool Active;
 
-        public void Update(ToneVoice state, RegisterFile registers, MappingStats stats, bool envelopeMode, bool allowTranspose)
+        public void Update(
+            ToneVoice state,
+            int tick,
+            ReadOnlySpan<EnvelopeSample> samples,
+            ReadOnlySpan<int> clockCounts,
+            double tickHz,
+            RegisterFile registers,
+            MappingStats stats,
+            bool envelopeMode,
+            bool allowTranspose)
         {
             if (!state.Playing)
             {
@@ -407,12 +500,7 @@ internal static class DmgWriter
             bool trigger;
             if (envelopeMode)
             {
-                if (noteOn)
-                {
-                    registers.Set(nrx2, EnvelopeByte(state.ConstantVolume, state.Volume, state.EnvelopePeriod));
-                }
-
-                trigger = noteOn;
+                trigger = envelope.Update(noteOn, tick, samples, clockCounts, tickHz, nrx2, registers);
             }
             else
             {
@@ -511,9 +599,19 @@ internal static class DmgWriter
     {
         private const int Channel = 3;
 
+        private readonly EnvelopeTracker envelope = new();
+
         public bool Active;
 
-        public void Update(NoiseVoice state, RegisterFile registers, MappingStats stats, bool envelopeMode)
+        public void Update(
+            NoiseVoice state,
+            int tick,
+            ReadOnlySpan<EnvelopeSample> samples,
+            ReadOnlySpan<int> clockCounts,
+            double tickHz,
+            RegisterFile registers,
+            MappingStats stats,
+            bool envelopeMode)
         {
             if (!state.Playing)
             {
@@ -534,12 +632,7 @@ internal static class DmgWriter
             bool trigger;
             if (envelopeMode)
             {
-                if (noteOn)
-                {
-                    registers.Set(GameBoy.NR42, EnvelopeByte(state.ConstantVolume, state.Volume, state.EnvelopePeriod));
-                }
-
-                trigger = noteOn;
+                trigger = envelope.Update(noteOn, tick, samples, clockCounts, tickHz, GameBoy.NR42, registers);
             }
             else
             {

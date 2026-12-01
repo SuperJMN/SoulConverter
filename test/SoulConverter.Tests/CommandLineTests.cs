@@ -128,20 +128,33 @@ public sealed class CommandLineTests : IDisposable
         Assert.Contains("DPCM dropped", output.ToString(), StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void Report_writes_the_conversion_report_as_json_with_the_options_given()
+    [Theory]
+    [InlineData("envelope")]
+    [InlineData("retrigger")]
+    public void Report_writes_the_conversion_report_as_json_with_the_options_given(string volumeMode)
     {
         var source = Source("tune.vgm", DemoSongs.FourChannel());
 
-        Assert.Equal(0, Run("convert", source, "--report", At("reports"), "--volume-mode", "envelope", "--tick-hz", "120", "--no-transpose", "--quiet"));
+        Assert.Equal(0, Run("convert", source, "--report", At("reports"), "--volume-mode", volumeMode, "--tick-hz", "120", "--no-transpose", "--quiet"));
 
         using var report = JsonDocument.Parse(File.ReadAllText(At("reports", "tune.json")));
         var settings = report.RootElement.GetProperty("settings");
-        Assert.Equal("envelope", settings.GetProperty("volume_mode").GetString());
+        Assert.Equal(volumeMode, settings.GetProperty("volume_mode").GetString());
         Assert.Equal(120, settings.GetProperty("tick_hz").GetDouble());
         Assert.False(settings.GetProperty("transpose_out_of_range").GetBoolean());
         Assert.Equal(At("tune.gb.vgm"), report.RootElement.GetProperty("output").GetProperty("path").GetString());
         Assert.True(report.RootElement.GetProperty("metrics").GetProperty("spectral_correlation").GetDouble() > 0.9);
+    }
+
+    [Fact]
+    public void Default_game_boy_conversion_uses_envelope_volume_mode()
+    {
+        var source = Source("tune.vgm", DemoSongs.FourChannel());
+
+        Assert.Equal(0, Run("convert", source, "--report", At("reports"), "--quiet"));
+
+        using var report = JsonDocument.Parse(File.ReadAllText(At("reports", "tune.json")));
+        Assert.Equal("envelope", report.RootElement.GetProperty("settings").GetProperty("volume_mode").GetString());
     }
 
     [Fact]

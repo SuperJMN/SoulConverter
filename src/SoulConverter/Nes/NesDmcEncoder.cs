@@ -45,6 +45,15 @@ internal static class NesDmcEncoder
     private const int LevelMax = 127;
     private const int MaxLengthByte = 255;
 
+    // 1-bit DPCM's maximum undistorted amplitude scales with its bit rate (slope = ±2 steps/bit),
+    // so encoding drums at the top DMC rate (index 15, 33.1 kHz) when ROM space permits avoids
+    // slope overload on bright snare cracks and gives full-swing punch, falling back to lower rates
+    // only if the 16 KB DMC bank runs tight.
+    private const int PreferredMinRateIndex = 15;
+    private const int FallbackMinRateIndex = 13;
+    private const double TargetNormalizedRms = 0.42;
+    private const double MaxCompressionDrive = 2.4;
+
     public static NesDmcPlan Plan(MusicalTimeline timeline, IReadOnlyDictionary<int, DpcmRole>? roleOverrides)
     {
         var triggers = new List<SampleRef>();
@@ -139,10 +148,10 @@ internal static class NesDmcEncoder
     /// starting from centered level 64 (±2 steps clamped to 0..127, LSB-first per byte), padded to
     /// <c>(lengthByte * 16) + 1</c> bytes.
     /// </summary>
-    public static (byte[] Payload, int LengthByte, int RateIndex) Encode(DecodedSample decoded)
+    public static (byte[] Payload, int LengthByte, int RateIndex) Encode(DecodedSample decoded, int? rateIndexOverride = null)
     {
         var waveform = decoded.Waveform;
-        var rateIndex = NearestRateIndex(decoded.RateHz);
+        var rateIndex = rateIndexOverride ?? Math.Max(NearestRateIndex(decoded.RateHz), PreferredMinRateIndex);
         var dmcRateHz = SampleRef.NtscCpuHz / SampleRef.RateTable[rateIndex];
         var rawBits = Math.Max(8, (int)Math.Round(decoded.DurationSeconds * dmcRateHz));
         var rawBytes = (rawBits + 7) / 8;
@@ -153,6 +162,23 @@ internal static class NesDmcEncoder
         var level = InitialLevel;
         var step = decoded.RateHz / dmcRateHz;
         var maxIndex = waveform.Length - 1;
+        var peak = 0.0;
+        for (var i = 0; i < waveform.Length; i++)
+        {
+            peak = Math.Max(peak, Math.Abs(waveform[i]));
+        }
+
+        var invPeak = peak > 1e-6 ? 1.0 / peak : 1.0;
+        var sumSq = 0.0;
+        for (var i = 0; i < waveform.Length; i++)
+        {
+            var normalized = waveform[i] * invPeak;
+            sumSq += normalized * normalized;
+        }
+
+        var normalizedRms = waveform.Length > 0 ? Math.Sqrt(sumSq / waveform.Length) : 0.0;
+        var drive = normalizedRms > 1e-6 ? Math.Clamp(TargetNormalizedRms / normalizedRms, 1.0, MaxCompressionDrive) : 1.0;
+        var normFactor = drive > 1.01 ? 1.0 / Math.Tanh(drive) : 1.0;
 
         for (var byteIndex = 0; byteIndex < byteCount; byteIndex++)
         {
@@ -163,8 +189,9 @@ internal static class NesDmcEncoder
                 double target;
                 if (bitIndex < rawBits && waveform.Length > 0)
                 {
-                    var sampleValue = SampleAt(waveform, bitIndex * step, step, maxIndex);
-                    target = InitialLevel + (sampleValue * 62.0);
+                    var sampleValue = SampleAt(waveform, bitIndex * step, step, maxIndex) * invPeak;
+                    var shaped = drive > 1.01 ? Math.Tanh(sampleValue * drive) * normFactor : sampleValue;
+                    target = InitialLevel + (shaped * 63.0);
                 }
                 else
                 {
@@ -230,6 +257,21 @@ internal static class NesDmcEncoder
         }
 
         var (payload, lengthByte, rateIndex) = Encode(decoded);
+        if (nextAddress + payload.Length > DmcEndAddress)
+        {
+            var nativeRate = NearestRateIndex(decoded.RateHz);
+            var fallbackRate = Math.Max(nativeRate, FallbackMinRateIndex);
+            if (fallbackRate < rateIndex)
+            {
+                (payload, lengthByte, rateIndex) = Encode(decoded, fallbackRate);
+            }
+
+            if (nextAddress + payload.Length > DmcEndAddress && nativeRate < rateIndex)
+            {
+                (payload, lengthByte, rateIndex) = Encode(decoded, nativeRate);
+            }
+        }
+
         var dmcRateHz = SampleRef.NtscCpuHz / SampleRef.RateTable[rateIndex];
         var durationSamples = (int)Math.Ceiling(payload.Length * 8.0 * Vgm.VgmLog.SampleRate / dmcRateHz);
         var key = new PayloadKey(payload);

@@ -99,20 +99,20 @@ internal static class SnPercussion
         return recipes;
     }
 
-    // Downward-swept low square kick (160-220 Hz down to ~110 Hz) with fast attenuation decay.
+    // Downward-swept low square kick (160-220 Hz down to ~110 Hz) with punchy attack and smooth decay.
     private static Recipe KickTone(SampleAnalysis analysis, Host host, double tickHz)
     {
         var f = analysis.Features;
         var basePitch = f.PitchHz is >= 30.0 and <= 400.0 ? f.PitchHz : 105.0;
         var startHz = Math.Clamp(basePitch * 1.8, 160.0, 220.0);
-        var body = Math.Clamp(f.EffectiveDuration, 0.04, 0.12);
-        var frameCount = Math.Max(2, Frames(body, tickHz));
+        var body = Math.Clamp(Math.Max(f.EffectiveDuration * 1.8, analysis.Decoded.DurationSeconds * 0.55), 0.065, 0.13);
+        var frameCount = Math.Max(3, Frames(body, tickHz));
         var steps = new VoiceStep[frameCount];
         for (var i = 0; i < frameCount; i++)
         {
             var t = frameCount > 1 ? i / (double)(frameCount - 1) : 0.0;
             var hz = startHz * Math.Pow(KickEndHz / startHz, t);
-            var volume = DecayVolume(15, 2, t);
+            var volume = PunchDecayVolume(15, 3, i, frameCount, holdFrames: 2);
             steps[i] = new VoiceStep(Period(hz, allowTranspose: false, out _), null, volume);
         }
 
@@ -127,13 +127,13 @@ internal static class SnPercussion
             steps);
     }
 
-    // Low white noise thump (fixed rate 2 = 1748 Hz): never touches any tonal channel.
+    // Low white noise thump (fixed rate 2 = 1748 Hz): holds peak for a punchy attack before decaying.
     private static Recipe KickNoise(SampleAnalysis analysis, double tickHz)
     {
         var f = analysis.Features;
-        var body = Math.Clamp(f.EffectiveDuration, 0.03, 0.10);
-        var frameCount = Frames(body, tickHz);
-        var steps = DecayNoiseSteps(control: 0x04 | 2, startVolume: 15, endVolume: 2, frameCount);
+        var body = Math.Clamp(Math.Max(f.EffectiveDuration * 2.0, analysis.Decoded.DurationSeconds * 0.55), 0.065, 0.12);
+        var frameCount = Math.Max(4, Frames(body, tickHz));
+        var steps = DecayNoiseSteps(control: 0x04 | 2, startVolume: 15, endVolume: 3, frameCount, holdFrames: 2);
         return new Recipe(
             Host.Ch4,
             DpcmRole.Kick,
@@ -144,14 +144,15 @@ internal static class SnPercussion
             Steps: steps);
     }
 
-    // Broadband white noise snare matched to the sample's spectral centroid.
+    // Broadband white noise snare matched to the sample's spectral centroid, with full-scale punch
+    // and a tail long enough to cut through three square tones.
     private static Recipe SnareNoise(SampleAnalysis analysis, double tickHz)
     {
         var f = analysis.Features;
-        var body = Math.Clamp(f.EffectiveDuration, 0.03, 0.12);
-        var frameCount = Frames(body, tickHz);
+        var body = Math.Clamp(Math.Max(f.EffectiveDuration * 2.0, analysis.Decoded.DurationSeconds * 0.8), 0.08, 0.18);
+        var frameCount = Math.Max(5, Frames(body, tickHz));
         var rate = NearestFixedNoiseRate(Math.Max(200.0, f.CentroidHz * NoiseCentroidRatio));
-        var steps = DecayNoiseSteps(control: 0x04 | rate, startVolume: 15, endVolume: 2, frameCount);
+        var steps = DecayNoiseSteps(control: 0x04 | rate, startVolume: 15, endVolume: 3, frameCount, holdFrames: 2);
         return new Recipe(
             Host.Ch4,
             DpcmRole.Snare,
@@ -193,9 +194,9 @@ internal static class SnPercussion
     private static Recipe HatNoise(SampleAnalysis analysis, double tickHz)
     {
         var f = analysis.Features;
-        var body = Math.Clamp(f.EffectiveDuration, 0.015, 0.05);
-        var frameCount = Frames(body, tickHz);
-        var steps = DecayNoiseSteps(control: 0x04, startVolume: 11, endVolume: 2, frameCount);
+        var body = Math.Clamp(f.EffectiveDuration, 0.025, 0.06);
+        var frameCount = Math.Max(2, Frames(body, tickHz));
+        var steps = DecayNoiseSteps(control: 0x04, startVolume: 13, endVolume: 3, frameCount, holdFrames: 1);
         return new Recipe(
             Host.Ch4,
             DpcmRole.Hat,
@@ -258,16 +259,27 @@ internal static class SnPercussion
             steps);
     }
 
-    private static VoiceStep[] DecayNoiseSteps(int control, int startVolume, int endVolume, int frameCount)
+    private static VoiceStep[] DecayNoiseSteps(int control, int startVolume, int endVolume, int frameCount, int holdFrames = 1)
     {
         var steps = new VoiceStep[frameCount];
         for (var i = 0; i < frameCount; i++)
         {
-            var t = frameCount > 1 ? i / (double)(frameCount - 1) : 0.0;
-            steps[i] = new VoiceStep(null, control, DecayVolume(startVolume, endVolume, t));
+            steps[i] = new VoiceStep(null, control, PunchDecayVolume(startVolume, endVolume, i, frameCount, holdFrames));
         }
 
         return steps;
+    }
+
+    private static int PunchDecayVolume(int startVolume, int endVolume, int frameIndex, int frameCount, int holdFrames)
+    {
+        var hold = Math.Min(Math.Max(1, holdFrames), frameCount);
+        if (frameIndex < hold || frameCount <= hold)
+        {
+            return Math.Clamp(startVolume, 1, 15);
+        }
+
+        var progress = (frameIndex - hold + 1) / (double)(frameCount - hold);
+        return DecayVolume(startVolume, endVolume, progress);
     }
 
     private static int DecayVolume(int startVolume, int endVolume, double progress)

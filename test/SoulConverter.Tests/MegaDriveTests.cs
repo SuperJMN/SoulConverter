@@ -750,6 +750,95 @@ public sealed class MegaDriveTests
         Assert.Equal(1, dmc["dropped_overflow"]!.GetValue<int>());
     }
 
+    [Fact]
+    public void Back_to_back_mega_drive_dac_drums_without_a_seek_split_on_a_playback_rate_jump()
+    {
+        // A low-rate kick (8820 Hz, wait 5) immediately followed by a high-rate snare (22050 Hz, wait 2)
+        // stored contiguously in the PCM bank with no 0xE0 seek between them must split into two timed hits.
+        var kick = new byte[400];
+        for (var i = 0; i < kick.Length; i++)
+        {
+            var env = Math.Exp(-i / 180.0);
+            var hz = 160.0 - (90.0 * i / kick.Length);
+            kick[i] = (byte)Math.Clamp(128 + (int)Math.Round(110.0 * env * Math.Sin(2.0 * Math.PI * hz * i / 8820.0)), 0, 255);
+        }
+
+        var snare = new byte[600];
+        var rng = new Random(7);
+        for (var i = 0; i < snare.Length; i++)
+        {
+            var env = Math.Exp(-i / 220.0);
+            snare[i] = (byte)Math.Clamp(128 + (int)Math.Round(100.0 * env * ((rng.NextDouble() * 2.0) - 1.0)), 0, 255);
+        }
+
+        var bank = new byte[kick.Length + snare.Length];
+        kick.CopyTo(bank, 0);
+        snare.CopyTo(bank, kick.Length);
+
+        var frame0 = new List<byte>();
+        frame0.AddRange(TestVgm.Ym(0, 0x2B, 0x80));
+        frame0.AddRange(TestVgm.Ym(1, 0xB6, 0xC0));
+        frame0.Add(0xE0);
+        frame0.AddRange([0, 0, 0, 0]);
+        for (var i = 0; i < kick.Length; i++)
+        {
+            frame0.Add(0x85); // 5 samples/step (~8820 Hz)
+        }
+
+        for (var i = 0; i < snare.Length; i++)
+        {
+            frame0.Add(0x82); // 2 samples/step (~22050 Hz)
+        }
+
+        var frames = new byte[12][];
+        frames[0] = [.. frame0];
+        for (var i = 1; i < frames.Length; i++)
+        {
+            frames[i] = [];
+        }
+
+        var source = TestVgm.MdLooping(null, includePsgClock: false, pcmBank: bank, frames);
+        var toNes = VgmConverter.Convert(source, SoundChip.Nes2A03);
+
+        var triggers = TestVgm.Writes(toNes.Vgm).Where(w => w.Register == 0x15 && (w.Value & 0x10) != 0).ToList();
+        Assert.Equal(2, triggers.Count);
+        var spacingMs = (triggers[1].Sample - triggers[0].Sample) * 1000.0 / 44100.0;
+        Assert.InRange(spacingMs, 35.0, 60.0); // kick is 400 * 5 = 2000 samples (~45.4 ms)
+    }
+
+    [Fact]
+    public void Mega_drive_to_nes_with_active_dmc_attenuates_pulses_to_balance_the_ducked_triangle_and_drums()
+    {
+        var (fnLead, blLead) = EncodeFmFreq(440.0);
+        var (fnBass, blBass) = EncodeFmFreq(130.81);
+        var kick = new byte[400];
+        for (var i = 0; i < kick.Length; i++)
+        {
+            var env = Math.Exp(-i / 180.0);
+            kick[i] = (byte)Math.Clamp(128 + (int)Math.Round(110.0 * env * Math.Sin(2.0 * Math.PI * 110.0 * i / 8820.0)), 0, 255);
+        }
+
+        var frame0 = new List<byte>();
+        frame0.AddRange(SetupSimpleFmVoice(0, fnLead, blLead, tl: 0));
+        frame0.AddRange(SetupSimpleFmVoice(1, fnBass, blBass, tl: 0));
+        frame0.AddRange(TestVgm.Ym(0, 0x2B, 0x80));
+        frame0.AddRange(TestVgm.Ym(1, 0xB6, 0xC0));
+        TestVgm.AppendMdDacPlay(frame0, offset: 0, count: kick.Length, waitSamples: 5);
+
+        var frames = new byte[6][];
+        frames[0] = [.. frame0];
+        for (var i = 1; i < frames.Length; i++)
+        {
+            frames[i] = [];
+        }
+
+        var source = TestVgm.MdLooping(null, includePsgClock: false, pcmBank: kick, frames);
+        var toNes = VgmConverter.Convert(source, SoundChip.Nes2A03);
+
+        var pulse1Vol = ScoreDecoder.Decode(SoundChip.Nes2A03, toNes.Vgm)[0][0].Volume;
+        Assert.InRange(pulse1Vol, 7, 11); // attenuated below full-scale 15 to match ducked triangle and DPCM
+    }
+
     private static double WaveformCorrelation(byte[] sourcePcm, double sourceRateHz, double[] decoded, double decodedRateHz)
     {
         var count = Math.Min(sourcePcm.Length, (int)(decoded.Length * sourceRateHz / decodedRateHz));

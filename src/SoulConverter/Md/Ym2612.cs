@@ -730,25 +730,28 @@ internal sealed class Ym2612
 
         Flush();
 
-        var bursts = new List<DacBurst>(rawBursts.Count);
+        // Back-to-back DAC hits stored contiguously in the VGM PCM bank often have no 0xE0 seek
+        // between them (e.g. an 8 kHz kick immediately followed by a 23 kHz snare). Split any raw
+        // burst wherever the local sample rate jumps abruptly so each drum keeps its own rate and beat.
+        var splitBursts = new List<(int? SeekOffset, List<(int Sample, byte Value)> Points)>(rawBursts.Count);
+        foreach (var (seekOffset, points) in rawBursts)
+        {
+            SplitOnRateJumps(seekOffset, points, splitBursts);
+        }
+
+        var bursts = new List<DacBurst>(splitBursts.Count);
         var pcmSamples = new Dictionary<SampleRef, DecodedSample>();
         var syntheticIds = new Dictionary<string, int>(StringComparer.Ordinal);
 
-        foreach (var (seekOffset, points) in rawBursts)
+        foreach (var (seekOffset, points) in splitBursts)
         {
-            var deltas = new List<int>(points.Count);
-            for (var index = 1; index < points.Count; index++)
-            {
-                var dt = points[index].Sample - points[index - 1].Sample;
-                if (dt > 0)
-                {
-                    deltas.Add(dt);
-                }
-            }
+            var elapsedSamples = points.Count > 1 ? points[^1].Sample - points[0].Sample : 0;
+            var avgDt = elapsedSamples > 0 ? elapsedSamples / (double)(points.Count - 1) : 5.0;
 
-            deltas.Sort();
-            var medianDt = deltas.Count > 0 ? deltas[deltas.Count / 2] : 5;
-            var rateHz = Math.Round(Math.Clamp(VgmLog.SampleRate / (double)Math.Max(1, medianDt), 1000.0, 44100.0), 1);
+            // Quantise to half-sample spacing so tiny Z80 refresh jitter does not split identical
+            // repeated drums into distinct samples.
+            var quantizedDt = Math.Max(1.0, Math.Round(avgDt * 2.0) / 2.0);
+            var rateHz = Math.Round(Math.Clamp(VgmLog.SampleRate / quantizedDt, 1000.0, 44100.0), 1);
 
             var waveform = new float[points.Count];
             var peak = 0f;
@@ -793,13 +796,71 @@ internal sealed class Ym2612
             }
 
             var startSample = points[0].Sample;
-            var endSample = points[^1].Sample + medianDt;
+            var endSample = points[^1].Sample + (int)Math.Round(avgDt);
             var startTick = Math.Clamp((int)Math.Round(startSample / samplesPerTick), 0, tickCount - 1);
             var endTick = Math.Clamp((int)Math.Round(endSample / samplesPerTick), startTick, tickCount - 1);
             bursts.Add(new DacBurst(sampleRef, startSample, startTick, endTick));
         }
 
         return (bursts, pcmSamples);
+    }
+
+    private static void SplitOnRateJumps(
+        int? seekOffset,
+        List<(int Sample, byte Value)> points,
+        List<(int? SeekOffset, List<(int Sample, byte Value)> Points)> output)
+    {
+        const int window = 64;
+        const double jumpRatio = 1.6;
+        if (points.Count < window * 2)
+        {
+            output.Add((seekOffset, points));
+            return;
+        }
+
+        var segmentStart = 0;
+        var index = window;
+        while (index < points.Count - window)
+        {
+            var prevSpan = points[index].Sample - points[index - window].Sample;
+            var nextSpan = points[index + window].Sample - points[index].Sample;
+            if (prevSpan > 0 && nextSpan > 0)
+            {
+                var ratio = Math.Max(prevSpan / (double)nextSpan, nextSpan / (double)prevSpan);
+                if (ratio >= jumpRatio)
+                {
+                    // Refine the split point around `index` to land right on the rate transition.
+                    var half = window / 2;
+                    var bestSplit = index;
+                    var bestRatio = ratio;
+                    var low = Math.Max(segmentStart + window, index - half);
+                    var high = Math.Min(points.Count - window - 1, index + half);
+                    for (var k = low; k <= high; k++)
+                    {
+                        var left = points[k].Sample - points[k - half].Sample;
+                        var right = points[k + half].Sample - points[k].Sample;
+                        if (left > 0 && right > 0)
+                        {
+                            var candidate = Math.Max(left / (double)right, right / (double)left);
+                            if (candidate > bestRatio)
+                            {
+                                bestRatio = candidate;
+                                bestSplit = k;
+                            }
+                        }
+                    }
+
+                    output.Add((segmentStart == 0 ? seekOffset : null, points.GetRange(segmentStart, bestSplit - segmentStart)));
+                    segmentStart = bestSplit;
+                    index = segmentStart + window;
+                    continue;
+                }
+            }
+
+            index += window / 4;
+        }
+
+        output.Add((segmentStart == 0 ? seekOffset : null, points.GetRange(segmentStart, points.Count - segmentStart)));
     }
 
     private sealed record DacBurst(SampleRef Ref, int StartSample, int StartTick, int EndTick);

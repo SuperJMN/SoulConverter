@@ -406,7 +406,7 @@ internal static class NesWriter
         {
             if (levels[2].Count == 0)
             {
-                return ([0, 1, 2], 1.0);
+                return ([0, 1, 2], hasDmc ? DmcTriangleScale : 1.0);
             }
 
             var triangleRms = Math.Sqrt(levels[2].Average(level => level * level));
@@ -414,7 +414,7 @@ internal static class NesWriter
             mdOtherLevels.AddRange(levels[0]);
             mdOtherLevels.AddRange(levels[1]);
             mdOtherLevels.AddRange(noiseLevels);
-            return ([0, 1, 2], ComputeTriangleGain(triangleRms, mdOtherLevels, triangleScale));
+            return ([0, 1, 2], ComputeTriangleGain(triangleRms, mdOtherLevels, triangleScale, allowAttenuate: hasDmc));
         }
 
         var active = Enumerable.Range(0, 3).Where(channel => levels[channel].Count > 0).ToArray();
@@ -477,26 +477,35 @@ internal static class NesWriter
         otherLevels.AddRange(levels[pulseChannels[0]]);
         otherLevels.AddRange(levels[pulseChannels[1]]);
         otherLevels.AddRange(noiseLevels);
-        return (mapping, ComputeTriangleGain(rms[triangleChannel], otherLevels, triangleScale));
+        return (mapping, ComputeTriangleGain(rms[triangleChannel], otherLevels, triangleScale, allowAttenuate: false));
     }
 
-    private static double ComputeTriangleGain(double triangleRms, List<double> otherLevels, double triangleScale)
+    // When DMC sits centered at $4011 = 64, the 2A03 TND mixer ducks the triangle by ~0.65x and
+    // leaves DPCM percussion quieter than full-scale pulses; allowing gain < 1.0 pulls the pulses
+    // down to match the ducked triangle and drums instead of letting pulses overpower the mix.
+    private static double ComputeTriangleGain(double triangleRms, List<double> otherLevels, double triangleScale, bool allowAttenuate)
     {
         if (otherLevels.Count == 0 || triangleRms <= 0)
         {
-            return 1.0;
+            return allowAttenuate ? triangleScale : 1.0;
         }
 
         var idealGain = triangleScale / triangleRms;
         var capLevel = Percentile(otherLevels, GainCapPercentile);
         var maxSafeGain = capLevel > 0 ? 1.0 / capLevel : idealGain;
-        return Math.Max(1.0, Math.Min(idealGain, maxSafeGain));
+        var minGain = allowAttenuate ? 0.45 : 1.0;
+        var upperBound = allowAttenuate ? Math.Min(triangleScale, maxSafeGain) : maxSafeGain;
+        return Math.Clamp(idealGain, minGain, Math.Max(minGain, upperBound));
     }
 
-    // Without boost, keep the source's 0-15 volume as-is; when boosting, scale the unquantised
-    // linear level so quiet 2 dB PSG steps stay distinct instead of double-rounding.
+    // Without scaling (gain == 1), keep the source's 0-15 volume as-is; when boosting or
+    // attenuating, scale from the unquantised linear level to avoid double-rounding.
     private static int ScaledVolume(bool playing, int volume, double linearLevel, double gain) =>
-        !playing ? 0 : gain <= 1.0 ? Math.Clamp(volume, 0, 15) : Math.Clamp((int)Math.Round(15.0 * linearLevel * gain), 1, 15);
+        !playing
+            ? 0
+            : Math.Abs(gain - 1.0) < 1e-6
+                ? Math.Clamp(volume, 0, 15)
+                : Math.Clamp((int)Math.Round(15.0 * linearLevel * gain), 1, 15);
 
     private static double Percentile(List<double> values, double percent)
     {

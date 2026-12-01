@@ -206,7 +206,7 @@ internal static class MdWriter
         }
 
         MarkLoopIfDue(writer, loopSample, totalSamples);
-        var vgm = writer.Finish(totalSamples, timeline.Log.Gd3, $"Converted from {timeline.Source.DisplayName()} by SoulConverter");
+        var vgm = writer.Finish(totalSamples, timeline.Log.Gd3, $"Converted from {timeline.Source.DisplayName()} by SoulConverter", VgmWriter.HeaderRateFor(timeline.TickHz));
 
         var result = new ChipWriteResult
         {

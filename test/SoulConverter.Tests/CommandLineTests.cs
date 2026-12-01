@@ -335,6 +335,26 @@ public sealed class CommandLineTests : IDisposable
         Assert.False(File.Exists(At("tune.gb.vgm")));
     }
 
+    [Fact]
+    public void A_pal_log_converts_at_50hz_on_the_command_line_unless_tick_hz_is_passed()
+    {
+        var pal = DemoSongs.FourChannel();
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(pal.AsSpan(0x24), 50u);
+        var source = Source("pal.vgm", pal);
+
+        Assert.Equal(0, Run("convert", source, "--report", At("auto"), "--quiet"));
+        using (var report = JsonDocument.Parse(File.ReadAllText(At("auto", "pal.json"))))
+        {
+            Assert.Equal(50, report.RootElement.GetProperty("settings").GetProperty("tick_hz").GetDouble());
+        }
+
+        Assert.Equal(0, Run("convert", source, "--tick-hz", "60", "--report", At("forced"), "--quiet"));
+        using (var report = JsonDocument.Parse(File.ReadAllText(At("forced", "pal.json"))))
+        {
+            Assert.Equal(60, report.RootElement.GetProperty("settings").GetProperty("tick_hz").GetDouble());
+        }
+    }
+
     private int Run(params string[] args) => CommandLine.Run(args, output, error);
 
     private string At(params string[] parts) => Path.Combine([directory, .. parts]);

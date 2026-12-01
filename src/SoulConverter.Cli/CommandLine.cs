@@ -148,7 +148,6 @@ public static class CommandLine
         var destination = OutputPath(source, arguments.Out, batch, target);
         var options = new ConversionOptions
         {
-            TickHz = arguments.TickHz,
             VolumeMode = arguments.VolumeMode,
             TransposeOutOfRange = !arguments.NoTranspose,
             Dpcm = arguments.Dpcm,
@@ -157,6 +156,10 @@ public static class CommandLine
             Analyze = !arguments.Quiet || arguments.Wav || arguments.Spectrogram || arguments.Report is not null,
             SourceName = Path.GetFullPath(source),
         };
+        if (arguments.TickHz is { } explicitTickHz)
+        {
+            options = options with { TickHz = explicitTickHz };
+        }
 
         var variants = arguments.Variants
             && sourceChip is SoundChip.Nes2A03 or SoundChip.MegaDriveYm2612
@@ -307,7 +310,7 @@ public static class CommandLine
 
         public SoundChip? To { get; private set; }
 
-        public double TickHz { get; private set; } = 60.0;
+        public double? TickHz { get; private set; }
 
         public VolumeMode VolumeMode { get; private set; } = ConversionOptions.Default.VolumeMode;
 

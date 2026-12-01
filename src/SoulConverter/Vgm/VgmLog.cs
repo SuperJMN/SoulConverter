@@ -59,6 +59,9 @@ internal sealed class VgmLog
 
     public required int Version { get; init; }
 
+    /// <summary>Playback rate declared in VGM header offset <c>0x24</c> (e.g. 50 for PAL, 60 for NTSC), or 0 if unset.</summary>
+    public int RateHz { get; init; }
+
     public int TotalSamples { get; set; }
 
     public int? LoopSample { get; set; }
@@ -87,6 +90,8 @@ internal sealed class VgmLog
 internal static class VgmLogReader
 {
     private const int MinHeaderSize = 0x40;
+    private const int MinHeaderRateHz = 25;
+    private const int MaxHeaderRateHz = 240;
     private const int SnClockOffset = 0x0C;
     private const int Ym2612ClockOffset = 0x2C;
     private const int DmgClockOffset = 0x80;
@@ -179,12 +184,14 @@ internal static class VgmLogReader
         var (chip, clock, secondaryClock, dataOffset) = Header(data, name);
         var loopOffset = U32(data, 0x1C);
 
+        var rawRate = HeaderU32(data, 0x24, dataOffset);
         var log = new VgmLog
         {
             Chip = chip,
             ClockHz = clock,
             SecondaryClockHz = secondaryClock,
             Version = (int)U32(data, 0x08),
+            RateHz = rawRate is >= MinHeaderRateHz and <= MaxHeaderRateHz ? (int)rawRate : 0,
             Gd3 = ReadGd3(data),
         };
 

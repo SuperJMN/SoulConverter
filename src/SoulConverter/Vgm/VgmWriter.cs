@@ -204,7 +204,7 @@ internal sealed class VgmWriter(SoundChip chip)
         RegisterWrites++;
     }
 
-    public byte[] Finish(int totalSamples, byte[]? gd3Source, string note)
+    public byte[] Finish(int totalSamples, byte[]? gd3Source, string note, int rateHz = 60)
     {
         totalSamples = Math.Max(totalSamples, sample);
         WaitUntil(totalSamples);
@@ -224,7 +224,7 @@ internal sealed class VgmWriter(SoundChip chip)
             Put(header, 0x20, totalSamples - loop);
         }
 
-        Put(header, 0x24, 60);
+        Put(header, 0x24, rateHz);
         Put(header, 0x34, HeaderSize - 0x34);
         switch (chip)
         {
@@ -288,6 +288,9 @@ internal sealed class VgmWriter(SoundChip chip)
         body.CopyTo(tag, 12);
         return tag;
     }
+
+    /// <summary>Standard VGM header rate (<c>0x24</c>) matching a timeline's grid (50 Hz for PAL, 60 Hz otherwise).</summary>
+    public static int HeaderRateFor(double tickHz) => Math.Abs(tickHz - 50.0) < 0.5 ? 50 : 60;
 
     private static void Put(byte[] target, int offset, int value) =>
         BinaryPrimitives.WriteUInt32LittleEndian(target.AsSpan(offset), unchecked((uint)value));

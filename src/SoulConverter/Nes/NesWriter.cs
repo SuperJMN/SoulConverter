@@ -120,7 +120,7 @@ internal static class NesWriter
 
         var totalSamples = Math.Max(timeline.TotalSamples, writer.Sample);
         MarkLoop(writer, timeline.LoopSample, totalSamples);
-        var vgm = writer.Finish(totalSamples, timeline.Log.Gd3, $"Converted from {timeline.Source.DisplayName()} by SoulConverter");
+        var vgm = writer.Finish(totalSamples, timeline.Log.Gd3, $"Converted from {timeline.Source.DisplayName()} by SoulConverter", VgmWriter.HeaderRateFor(timeline.TickHz));
 
         var result = new ChipWriteResult
         {

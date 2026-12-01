@@ -137,7 +137,7 @@ internal static class SnWriter
             }
         }
 
-        var vgm = writer.Finish(timeline.TotalSamples, timeline.Log.Gd3, $"Converted from {timeline.Source.DisplayName()} by SoulConverter");
+        var vgm = writer.Finish(timeline.TotalSamples, timeline.Log.Gd3, $"Converted from {timeline.Source.DisplayName()} by SoulConverter", VgmWriter.HeaderRateFor(timeline.TickHz));
         var result = new ChipWriteResult
         {
             Vgm = vgm,

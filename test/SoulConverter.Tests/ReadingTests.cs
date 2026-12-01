@@ -259,4 +259,33 @@ public sealed class ReadingTests
         Assert.Equal(SoundChip.Sn76489, result.Source);
         Assert.False(result.IsSilent);
     }
+
+    [Fact]
+    public void A_pal_nes_log_uses_its_50hz_header_rate_unless_tick_hz_is_set_explicitly()
+    {
+        var pal = TestVgm.Nes([(0x4015, 0x01), (0x4000, 0xBF), (0x4002, 0xFD), (0x4003, 0x08)], [], []);
+        BinaryPrimitives.WriteUInt32LittleEndian(pal.AsSpan(0x84), 1662607u);
+        BinaryPrimitives.WriteUInt32LittleEndian(pal.AsSpan(0x24), 50u);
+
+        var auto = VgmConverter.Convert(pal, SoundChip.GameBoyDmg);
+        Assert.Equal(50.0, auto.Report["settings"]!["tick_hz"]!.GetValue<double>());
+
+        var forced = VgmConverter.Convert(pal, SoundChip.GameBoyDmg, new ConversionOptions { TickHz = 60.0 });
+        Assert.Equal(60.0, forced.Report["settings"]!["tick_hz"]!.GetValue<double>());
+    }
+
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(10u)]
+    [InlineData(500u)]
+    [InlineData(0xFFFFFFFFu)]
+    public void An_unset_or_out_of_range_header_rate_falls_back_to_60hz(uint headerRate)
+    {
+        var source = TestVgm.Nes([(0x4015, 0x01), (0x4000, 0xBF), (0x4002, 0xFD), (0x4003, 0x08)], [], []);
+        BinaryPrimitives.WriteUInt32LittleEndian(source.AsSpan(0x24), headerRate);
+
+        var result = VgmConverter.Convert(source, SoundChip.GameBoyDmg);
+
+        Assert.Equal(60.0, result.Report["settings"]!["tick_hz"]!.GetValue<double>());
+    }
 }

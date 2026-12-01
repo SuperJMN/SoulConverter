@@ -37,6 +37,7 @@ public static class VgmConverter
         var name = options.SourceName ?? "<memory>";
         var data = VgmLogReader.Decompress(source.Span);
         var log = VgmLogReader.Read(data, name);
+        options = ResolveTickRate(log, options);
         var reader = ChipFormats.For(log.Chip);
         var timeline = reader.Read(log, options);
 
@@ -134,6 +135,7 @@ public static class VgmConverter
             return [];
         }
 
+        options = ResolveTickRate(log, options);
         var timeline = ChipFormats.For(log.Chip).Read(log, options);
         var refs = timeline.Frames.Where(frame => frame.Dmc is { Started: true, Sample: not null }).Select(frame => frame.Dmc.Sample!);
         return
@@ -148,6 +150,11 @@ public static class VgmConverter
                 [.. entry.Value.Decoded.Waveform.Select(value => (double)value)])),
         ];
     }
+
+    private static ConversionOptions ResolveTickRate(VgmLog log, ConversionOptions options) =>
+        !options.HasExplicitTickHz && log.RateHz > 0 && log.RateHz != options.TickHz
+            ? options with { TickHz = log.RateHz }
+            : options;
 
     private static ConversionResult SameChip(byte[] data, VgmLog log, MusicalTimeline timeline, ConversionOptions options, string name)
     {

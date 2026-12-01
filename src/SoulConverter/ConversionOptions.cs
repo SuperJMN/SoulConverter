@@ -3,8 +3,13 @@ namespace SoulConverter;
 /// <summary>How a log is converted. The defaults suit a build that only needs the target log.</summary>
 public sealed record ConversionOptions
 {
+    private readonly double? tickHz;
+
     /// <summary>The default options.</summary>
     public static ConversionOptions Default { get; } = new();
+
+    /// <summary>The fallback <see cref="TickHz"/> when the VGM header declares no playback rate.</summary>
+    public const double DefaultTickHz = 60.0;
 
     /// <summary>The lowest <see cref="TickHz"/> accepted.</summary>
     public const double MinTickHz = 1.0;
@@ -13,11 +18,18 @@ public sealed record ConversionOptions
     public const double MaxTickHz = 1000.0;
 
     /// <summary>
-    /// The resolution of the conversion grid, in ticks per second. 60 by default; raise it when
-    /// the source updates a voice several times per frame (fast arpeggios), at the cost of size.
-    /// Between <see cref="MinTickHz"/> and <see cref="MaxTickHz"/>.
+    /// The resolution of the conversion grid, in ticks per second. When left unset, follows the
+    /// VGM header's playback rate (<c>0x24</c>, e.g. 50 Hz for PAL logs) and falls back to 60 Hz;
+    /// raise it when the source updates a voice several times per frame (fast arpeggios), at the
+    /// cost of size. Between <see cref="MinTickHz"/> and <see cref="MaxTickHz"/>.
     /// </summary>
-    public double TickHz { get; init; } = 60.0;
+    public double TickHz
+    {
+        get => tickHz ?? DefaultTickHz;
+        init => tickHz = value;
+    }
+
+    internal bool HasExplicitTickHz => tickHz.HasValue;
 
     /// <summary>How a Game Boy target follows the source's volume. Defaults to <see cref="VolumeMode.Envelope"/>.</summary>
     public VolumeMode VolumeMode { get; init; } = VolumeMode.Envelope;

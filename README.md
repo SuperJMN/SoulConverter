@@ -118,7 +118,7 @@ Desde el repositorio, sin instalar nada: `dotnet run --project src/SoulConverter
 | Opción | Efecto |
 |---|---|
 | `--to auto\|nes\|gb\|sms\|md` | chip de destino (`md` admite los alias `genesis` y `ym2612`). `auto` (por defecto) lleva un log de NES al Game Boy y uno de Game Boy a la NES; los logs de SN76489 y Mega Drive necesitan que indiques destino. |
-| `--tick-hz N` | resolución de la rejilla de conversión (60 Hz por defecto, de 1 a 1000). Súbelo si el tema usa arpegios rápidos. |
+| `--tick-hz N` | resolución de la rejilla de conversión (sigue la tasa de la cabecera VGM —50 Hz en PAL, 60 Hz en NTSC— por defecto, de 1 a 1000). Súbelo si el tema usa arpegios rápidos. |
 | `--volume-mode envelope` | (por defecto, destino Game Boy) ajusta la unidad de envolvente por hardware del Game Boy (64 Hz) a la curva de volumen de cada nota —incluidos los *fades* por software de NES, SN76489 y Mega Drive— con un único disparo por nota (re-anclando sólo si la curva diverge mucho). Suena limpio, sin zumbido a 60 Hz, y ocupa menos. |
 | `--volume-mode retrigger` | volumen fijo por tick igual al del origen, re-disparando el canal cada vez que cambia. Sigue la dinámica tick a tick, a costa de más bytes y cortes de fase en notas con *fade*. |
 | `--no-transpose` | recorta las notas por debajo del rango del destino en vez de subirlas una octava. |
@@ -249,10 +249,11 @@ procedimiento (sin muestras externas):
 El lector reproduce los 6 canales FM (incluyendo el modo especial del canal 3),
 los 8 algoritmos, las envolventes ADSR por operador, el brillo de los moduladores
 (que orienta la elección de ciclo de trabajo en destinos de pulso), el modo DAC
-del canal 6 (tanto `0x67`/`0xE0`/`0x80-0x8F` como los comandos de stream DAC
-`0x90-0x95`, que se transcodifican a DPCM en la NES y entran en el clasificador
-de percusión para Game Boy y SN76489; los bloques PCM comprimidos `0x67` de tipo
-`0x40-0x7F` se omiten) y las escrituras
+del canal 6 (tanto `0x67`/`0xE0`/`0x80-0x8F` y los comandos de stream DAC
+`0x90-0x95` como escrituras directas `0x52 0x2A`, que se deduplican, se
+transcodifican a DPCM en la NES y entran en el clasificador de percusión para
+Game Boy y SN76489; los bloques PCM comprimidos `0x67` de tipo `0x40-0x7F` se
+omiten) y las escrituras
 del SN76489 compañero. Cuando el tema supera las 3 voces tonales de un destino de
 8 bits, el reductor de polifonía colapsa primero las pistas de *chorus* desafinado
 y los ecos con retardo, asigna roles (bajo al triángulo/onda, melodía al pulso 1

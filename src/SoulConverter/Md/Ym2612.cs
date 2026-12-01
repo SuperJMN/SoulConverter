@@ -51,7 +51,10 @@ internal sealed class Ym2612
     private const double AudibleAmplitudeThreshold = 0.015; // ~-36.5 dB
     private const double MaxEgAttenuation = 1023.0;
     private const int DacBurstGapSamples = 441; // 10 ms silence splits consecutive DAC hits
+    private const int DacChokeGapSamples = 1102; // 25 ms: a shorter prefix followed immediately by another hit was choked
     private const int MinDacBurstSamples = 8;
+    private const int MinPrefixMatchSamples = 16;
+    private const double CanonicalTailLengthRatio = 0.85;
 
     private readonly double clockHz;
     private readonly double egRateHz;
@@ -696,13 +699,40 @@ internal sealed class Ym2612
             else if (write.Register == 0x2A && dacOn)
             {
                 var isNeutral = Math.Abs(write.Value - 128) <= 2;
-                if (isNeutral)
+                if (current is null)
+                {
+                    if (isNeutral)
+                    {
+                        lastDacSample = write.Sample;
+                        continue;
+                    }
+
+                    current = [];
+                    currentSeek = pendingSeek;
+                    pendingSeek = null;
+                    silentSinceSample = -1;
+                }
+                else if (lastDacSample >= 0 && write.Sample - lastDacSample >= DacBurstGapSamples)
+                {
+                    Flush();
+                    if (isNeutral)
+                    {
+                        lastDacSample = write.Sample;
+                        continue;
+                    }
+
+                    current = [];
+                    currentSeek = pendingSeek;
+                    pendingSeek = null;
+                    silentSinceSample = -1;
+                }
+                else if (isNeutral)
                 {
                     if (silentSinceSample < 0)
                     {
                         silentSinceSample = write.Sample;
                     }
-                    else if (current is not null && write.Sample - silentSinceSample >= DacBurstGapSamples)
+                    else if (write.Sample - silentSinceSample >= DacBurstGapSamples)
                     {
                         // A sustained neutral-level run splits continuous-DAC streams into distinct hits.
                         Flush();
@@ -713,14 +743,6 @@ internal sealed class Ym2612
                 else
                 {
                     silentSinceSample = -1;
-                }
-
-                if (current is null || (lastDacSample >= 0 && write.Sample - lastDacSample >= DacBurstGapSamples))
-                {
-                    Flush();
-                    current = [];
-                    currentSeek = pendingSeek;
-                    pendingSeek = null;
                 }
 
                 current.Add((write.Sample, (byte)write.Value));
@@ -739,25 +761,26 @@ internal sealed class Ym2612
             SplitOnRateJumps(seekOffset, points, splitBursts);
         }
 
-        var bursts = new List<DacBurst>(splitBursts.Count);
-        var pcmSamples = new Dictionary<SampleRef, DecodedSample>();
-        var syntheticIds = new Dictionary<string, int>(StringComparer.Ordinal);
+        var candidates = new List<DacCandidate>(splitBursts.Count);
+        var syntheticGroups = new List<(int Address, byte[] CanonicalBytes)>();
 
         foreach (var (seekOffset, points) in splitBursts)
         {
-            var elapsedSamples = points.Count > 1 ? points[^1].Sample - points[0].Sample : 0;
-            var avgDt = elapsedSamples > 0 ? elapsedSamples / (double)(points.Count - 1) : 5.0;
+            var stepSamples = EstimateStepSamples(points, 0, points.Count);
 
             // Quantise to half-sample spacing so tiny Z80 refresh jitter does not split identical
             // repeated drums into distinct samples.
-            var quantizedDt = Math.Max(1.0, Math.Round(avgDt * 2.0) / 2.0);
+            var quantizedDt = Math.Max(1.0, Math.Round(stepSamples * 2.0) / 2.0);
             var rateHz = Math.Round(Math.Clamp(VgmLog.SampleRate / quantizedDt, 1000.0, 44100.0), 1);
 
+            var rawBytes = new byte[points.Count];
             var waveform = new float[points.Count];
             var peak = 0f;
             for (var index = 0; index < points.Count; index++)
             {
-                var sampleVal = (points[index].Value - 128) / 128.0f;
+                var value = points[index].Value;
+                rawBytes[index] = value;
+                var sampleVal = (value - 128) / 128.0f;
                 waveform[index] = sampleVal;
                 peak = Math.Max(peak, Math.Abs(sampleVal));
             }
@@ -775,34 +798,143 @@ internal sealed class Ym2612
             }
             else
             {
-                var fingerprint = Convert.ToHexString(points.Take(32).Select(p => p.Value).ToArray()) + ":" + points.Count;
-                if (!syntheticIds.TryGetValue(fingerprint, out address))
+                address = ResolveSyntheticAddress(syntheticGroups, rawBytes);
+            }
+
+            var startSample = points[0].Sample;
+            var endSample = points[^1].Sample + (int)Math.Round(stepSamples);
+            candidates.Add(new DacCandidate(
+                Address: address,
+                RateIndex: (int)Math.Clamp(Math.Round(rateHz), 1, 44100),
+                RateHz: rateHz,
+                RawBytes: rawBytes,
+                Waveform: waveform,
+                StartSample: startSample,
+                EndSample: endSample));
+        }
+
+        // For each (address, rate), find the longest observed capture so slightly trimmed tails or
+        // hits choked early by the next drum reuse the canonical waveform instead of spawning
+        // duplicate samples (which would waste the 16 KB NES DMC bank and fragment reports).
+        var longestByKey = new Dictionary<(int Address, int RateIndex), DacCandidate>();
+        foreach (var candidate in candidates)
+        {
+            var key = (candidate.Address, candidate.RateIndex);
+            if (!longestByKey.TryGetValue(key, out var longest) || candidate.RawBytes.Length > longest.RawBytes.Length)
+            {
+                longestByKey[key] = candidate;
+            }
+        }
+
+        var bursts = new List<DacBurst>(candidates.Count);
+        var pcmSamples = new Dictionary<SampleRef, DecodedSample>();
+
+        for (var i = 0; i < candidates.Count; i++)
+        {
+            var candidate = candidates[i];
+            var canonical = candidate;
+            var longest = longestByKey[(candidate.Address, candidate.RateIndex)];
+            if (candidate.RawBytes.Length < longest.RawBytes.Length
+                && longest.RawBytes.AsSpan(0, candidate.RawBytes.Length).SequenceEqual(candidate.RawBytes))
+            {
+                var minorTailTrim = candidate.RawBytes.Length >= longest.RawBytes.Length * CanonicalTailLengthRatio;
+                var chokedByNext = i + 1 < candidates.Count
+                    && candidates[i + 1].StartSample - candidate.EndSample <= DacChokeGapSamples;
+                if (minorTailTrim || chokedByNext)
                 {
-                    address = 0x100000 + (syntheticIds.Count * 0x100);
-                    syntheticIds[fingerprint] = address;
+                    canonical = longest;
                 }
             }
 
             var sampleRef = new SampleRef(
-                Address: address,
-                Length: points.Count,
-                RateIndex: (int)Math.Clamp(Math.Round(rateHz), 1, 44100),
-                CustomRateHz: rateHz,
-                CustomDurationSeconds: points.Count / rateHz);
+                Address: canonical.Address,
+                Length: canonical.RawBytes.Length,
+                RateIndex: canonical.RateIndex,
+                CustomRateHz: canonical.RateHz,
+                CustomDurationSeconds: canonical.RawBytes.Length / canonical.RateHz);
 
             if (!pcmSamples.ContainsKey(sampleRef))
             {
-                pcmSamples[sampleRef] = new DecodedSample(sampleRef, waveform, rateHz);
+                pcmSamples[sampleRef] = new DecodedSample(sampleRef, canonical.Waveform, canonical.RateHz);
             }
 
-            var startSample = points[0].Sample;
-            var endSample = points[^1].Sample + (int)Math.Round(avgDt);
-            var startTick = Math.Clamp((int)Math.Round(startSample / samplesPerTick), 0, tickCount - 1);
-            var endTick = Math.Clamp((int)Math.Round(endSample / samplesPerTick), startTick, tickCount - 1);
-            bursts.Add(new DacBurst(sampleRef, startSample, startTick, endTick));
+            var startTick = Math.Clamp((int)Math.Round(candidate.StartSample / samplesPerTick), 0, tickCount - 1);
+            var endTick = Math.Clamp((int)Math.Round(candidate.EndSample / samplesPerTick), startTick, tickCount - 1);
+            bursts.Add(new DacBurst(sampleRef, candidate.StartSample, startTick, endTick));
         }
 
         return (bursts, pcmSamples);
+    }
+
+    private static int ResolveSyntheticAddress(List<(int Address, byte[] CanonicalBytes)> groups, byte[] rawBytes)
+    {
+        for (var i = 0; i < groups.Count; i++)
+        {
+            var (address, canonical) = groups[i];
+            if (IsSameSample(rawBytes, canonical))
+            {
+                if (rawBytes.Length > canonical.Length)
+                {
+                    groups[i] = (address, rawBytes);
+                }
+
+                return address;
+            }
+        }
+
+        var nextAddress = 0x100000 + (groups.Count * 0x100);
+        groups.Add((nextAddress, rawBytes));
+        return nextAddress;
+    }
+
+    private static bool IsSameSample(byte[] a, byte[] b)
+    {
+        var minLength = Math.Min(a.Length, b.Length);
+        if (minLength < MinPrefixMatchSamples)
+        {
+            return a.Length == b.Length && a.AsSpan().SequenceEqual(b);
+        }
+
+        return a.AsSpan(0, minLength).SequenceEqual(b.AsSpan(0, minLength));
+    }
+
+    private static double EstimateStepSamples(List<(int Sample, byte Value)> points, int start, int count)
+    {
+        if (count <= 1)
+        {
+            return 5.0;
+        }
+
+        var deltaCount = count - 1;
+        var deltas = new int[deltaCount];
+        for (var i = 0; i < deltaCount; i++)
+        {
+            deltas[i] = Math.Max(0, points[start + i + 1].Sample - points[start + i].Sample);
+        }
+
+        Array.Sort(deltas);
+        var median = deltas[deltaCount / 2];
+        if (median <= 0)
+        {
+            var span = points[start + count - 1].Sample - points[start].Sample;
+            return span > 0 ? span / (double)deltaCount : 5.0;
+        }
+
+        // Exclude outlier gaps (such as brief 68000 Z80-BUSREQ stalls during VBlank) while preserving
+        // fractional playback rates that alternate between adjacent integer sample steps.
+        var outlierLimit = Math.Max(median * 2.5, median + 4.0);
+        long sum = 0;
+        var kept = 0;
+        for (var i = 0; i < deltaCount; i++)
+        {
+            if (deltas[i] <= outlierLimit)
+            {
+                sum += deltas[i];
+                kept++;
+            }
+        }
+
+        return kept > 0 ? sum / (double)kept : median;
     }
 
     private static void SplitOnRateJumps(
@@ -826,34 +958,46 @@ internal sealed class Ym2612
             var nextSpan = points[index + window].Sample - points[index].Sample;
             if (prevSpan > 0 && nextSpan > 0)
             {
-                var ratio = Math.Max(prevSpan / (double)nextSpan, nextSpan / (double)prevSpan);
-                if (ratio >= jumpRatio)
+                var spanRatio = Math.Max(prevSpan / (double)nextSpan, nextSpan / (double)prevSpan);
+                if (spanRatio >= jumpRatio)
                 {
-                    // Refine the split point around `index` to land right on the rate transition.
-                    var half = window / 2;
-                    var bestSplit = index;
-                    var bestRatio = ratio;
-                    var low = Math.Max(segmentStart + window, index - half);
-                    var high = Math.Min(points.Count - window - 1, index + half);
-                    for (var k = low; k <= high; k++)
+                    // Confirm with stall-resistant step estimates so a brief Z80-BUSREQ stall inside
+                    // one window does not split a single constant-rate drum into two hits.
+                    var prevStep = EstimateStepSamples(points, index - window, window + 1);
+                    var nextStep = EstimateStepSamples(points, index, window + 1);
+                    var robustRatio = prevStep > 0 && nextStep > 0
+                        ? Math.Max(prevStep / nextStep, nextStep / prevStep)
+                        : 1.0;
+                    if (robustRatio >= jumpRatio)
                     {
-                        var left = points[k].Sample - points[k - half].Sample;
-                        var right = points[k + half].Sample - points[k].Sample;
-                        if (left > 0 && right > 0)
+                        // Refine the split point around `index` using raw half-window spans, which
+                        // peak uniquely on the true rate transition instead of plateauing when the
+                        // outlier filter trims slow steps inside a mostly-fast window.
+                        var half = window / 2;
+                        var bestSplit = index;
+                        var bestRatio = 0.0;
+                        var low = Math.Max(segmentStart + window, index - half);
+                        var high = Math.Min(points.Count - window - 1, index + half);
+                        for (var k = low; k <= high; k++)
                         {
-                            var candidate = Math.Max(left / (double)right, right / (double)left);
-                            if (candidate > bestRatio)
+                            var left = points[k].Sample - points[k - half].Sample;
+                            var right = points[k + half].Sample - points[k].Sample;
+                            if (left > 0 && right > 0)
                             {
-                                bestRatio = candidate;
-                                bestSplit = k;
+                                var candidate = Math.Max(left / (double)right, right / (double)left);
+                                if (candidate > bestRatio)
+                                {
+                                    bestRatio = candidate;
+                                    bestSplit = k;
+                                }
                             }
                         }
-                    }
 
-                    output.Add((segmentStart == 0 ? seekOffset : null, points.GetRange(segmentStart, bestSplit - segmentStart)));
-                    segmentStart = bestSplit;
-                    index = segmentStart + window;
-                    continue;
+                        output.Add((segmentStart == 0 ? seekOffset : null, points.GetRange(segmentStart, bestSplit - segmentStart)));
+                        segmentStart = bestSplit;
+                        index = segmentStart + window;
+                        continue;
+                    }
                 }
             }
 
@@ -862,6 +1006,15 @@ internal sealed class Ym2612
 
         output.Add((segmentStart == 0 ? seekOffset : null, points.GetRange(segmentStart, points.Count - segmentStart)));
     }
+
+    private sealed record DacCandidate(
+        int Address,
+        int RateIndex,
+        double RateHz,
+        byte[] RawBytes,
+        float[] Waveform,
+        int StartSample,
+        int EndSample);
 
     private sealed record DacBurst(SampleRef Ref, int StartSample, int StartTick, int EndTick);
 

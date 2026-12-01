@@ -1363,4 +1363,218 @@ public sealed class MegaDriveTests
 
         return TestVgm.Md(allFrames);
     }
+
+    [Fact]
+    public void Raw_direct_2a_dac_hits_with_z80_bus_stall_and_tail_trim_deduplicate_into_one_sample()
+    {
+        // Mimics a SoulRipper Mega Drive rip: no 0x67 PCM bank and no 0xE0 seeks, only raw 0x52 0x2A
+        // writes spaced with 0x70-0x7F/0x61 sub-frame waits, idle neutral 0x80 bytes, a brief 68k
+        // Z80-BUSREQ stall mid-hit, a slightly trimmed tail, and an early hit choked by a snare.
+        var kick = TestVgm.SyntheticKickPcm(rateHz: 8820, length: 500);
+        var snare = TestVgm.SyntheticSnarePcm(seed: 42, length: 400);
+
+        var stream = new List<byte>();
+        stream.AddRange(TestVgm.Ym(0, 0x2B, 0x80)); // DAC enable
+        stream.AddRange(TestVgm.Ym(1, 0xB6, 0xC0)); // CH6 L+R
+
+        // Idle neutral 0x80 writes before the first drum must not open a bogus burst.
+        AppendRawDac(stream, Enumerable.Repeat((byte)0x80, 40).ToArray(), waitSamples: 5);
+        AppendWait(stream, 1000);
+
+        // Hit 1: full 500-byte kick at 8820 Hz (wait 5).
+        AppendRawDac(stream, kick, waitSamples: 5);
+        AppendWait(stream, 1500);
+
+        // Hit 2: same kick interrupted mid-way by a 200-sample (~4.5 ms) 68k BUSREQ stall.
+        AppendRawDac(stream, kick, waitSamples: 5, stallAtIndex: 200, stallSamples: 200);
+        AppendWait(stream, 1500);
+
+        // Hit 3: same kick with a slightly trimmed tail (460 bytes = 92% of full length).
+        AppendRawDac(stream, kick[..460], waitSamples: 5);
+        AppendWait(stream, 1500);
+
+        // Hit 4: same kick choked early at 220 bytes, followed 10.5 ms later by a distinct snare.
+        AppendRawDac(stream, kick[..220], waitSamples: 5);
+        AppendWait(stream, 460); // > 10 ms burst gap, < 25 ms choke window
+        AppendRawDac(stream, snare, waitSamples: 5);
+        AppendWait(stream, 1500);
+
+        var source = BuildRawMdVgm(stream, ymClock: 7670454, psgClock: 3579545, rateHz: 60);
+
+        var analyzed = VgmConverter.AnalyzeDpcm(source);
+        Assert.Equal(2, analyzed.Count);
+        Assert.Equal(DpcmRole.Kick, analyzed[0].Role);
+        Assert.NotEqual(analyzed[0].Address, analyzed[1].Address);
+        Assert.True(analyzed[1].Role is DpcmRole.Snare or DpcmRole.Hat);
+
+        var toNes = VgmConverter.Convert(source, SoundChip.Nes2A03);
+        Assert.False(toNes.IsSilent);
+        Assert.Equal(2, TestVgm.NesDmcBlocks(toNes.Vgm).Count);
+        var dmc = toNes.Report["dmc"]!.AsObject();
+        Assert.Equal(2, dmc["samples"]!.GetValue<int>());
+        Assert.Equal(5, dmc["hits"]!.GetValue<int>());
+        Assert.Equal(0, dmc["dropped_overflow"]!.GetValue<int>());
+
+        var toGb = VgmConverter.Convert(source, SoundChip.GameBoyDmg, new ConversionOptions { Dpcm = DpcmStrategy.Safe });
+        Assert.False(toGb.IsSilent);
+        var gbDpcm = toGb.Report["dpcm"]!.AsObject();
+        Assert.Equal(2, gbDpcm["samples"]!.AsArray().Count);
+        Assert.Equal(5, gbDpcm["placed"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public void Raw_direct_2a_dac_sample_played_at_multiple_rates_groups_under_one_address()
+    {
+        // A sustained periodic bass sample played via raw 0x52 0x2A writes at three distinct playback
+        // rates (with slight length variation) must share one synthetic address so song-context
+        // analysis recognizes it as a melodic instrument.
+        var bass = new byte[1200];
+        for (var i = 0; i < bass.Length; i++)
+        {
+            var env = 0.4 + (0.6 * Math.Exp(-i / 900.0));
+            var wave = Math.Sin(2.0 * Math.PI * 110.0 * i / 8820.0)
+                + (0.35 * Math.Sin(4.0 * Math.PI * 110.0 * i / 8820.0));
+            bass[i] = (byte)Math.Clamp(128 + (int)Math.Round(wave * env * 85.0), 0, 255);
+        }
+
+        var stream = new List<byte>();
+        stream.AddRange(TestVgm.Ym(0, 0x2B, 0x80));
+        stream.AddRange(TestVgm.Ym(1, 0xB6, 0xC0));
+        AppendRawDac(stream, bass, waitSamples: 4);       // 11025 Hz
+        AppendWait(stream, 1000);
+        AppendRawDac(stream, bass[..1150], waitSamples: 5); // 8820 Hz (slightly shorter)
+        AppendWait(stream, 1000);
+        AppendRawDac(stream, bass[..1100], waitSamples: 6); // 7350 Hz (slightly shorter)
+        AppendWait(stream, 1000);
+
+        var source = BuildRawMdVgm(stream, ymClock: 7670454, psgClock: 3579545, rateHz: 60);
+
+        var analyzed = VgmConverter.AnalyzeDpcm(source);
+        Assert.Equal(3, analyzed.Count);
+        Assert.Single(analyzed.Select(sample => sample.Address).Distinct());
+        Assert.All(analyzed, sample => Assert.Equal(DpcmRole.Tonal, sample.Role));
+    }
+
+    [Fact]
+    public void Pal_mega_drive_log_uses_50hz_header_rate_by_default_and_respects_explicit_tick_hz()
+    {
+        const double palYmClock = 7600489.0;
+        const int palPsgClock = 3546893;
+        var (fnum, block) = EncodeFmFreq(440.0, palYmClock);
+
+        var stream = new List<byte>();
+        stream.AddRange(SetupSimpleFmVoice(0, fnum, block, tl: 2));
+        for (var frame = 0; frame < 6; frame++)
+        {
+            AppendWait(stream, 887); // ~49.70 Hz PAL Mega Drive frame wait (SoulRipper format)
+        }
+
+        var source = BuildRawMdVgm(stream, ymClock: (uint)palYmClock, psgClock: palPsgClock, rateHz: 50);
+
+        var auto = VgmConverter.Convert(source, SoundChip.Nes2A03);
+        Assert.Equal(50.0, auto.Report["settings"]!["tick_hz"]!.GetValue<double>());
+        Assert.Equal(50u, System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(auto.Vgm.AsSpan(0x24)));
+        var played = ScoreDecoder.Decode(SoundChip.Nes2A03, auto.Vgm)[2][0];
+        Assert.True(played.Playing);
+        var cents = Math.Abs(1200.0 * Math.Log2(played.Hz / 440.0));
+        Assert.True(cents < 15.0, $"PAL Mega Drive 440 Hz landed at {played.Hz:0.0} Hz ({cents:0.1} cents off)");
+
+        var forced = VgmConverter.Convert(source, SoundChip.Nes2A03, new ConversionOptions { TickHz = 60.0 });
+        Assert.Equal(60.0, forced.Report["settings"]!["tick_hz"]!.GetValue<double>());
+        Assert.Equal(60u, System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(forced.Vgm.AsSpan(0x24)));
+    }
+
+    [Fact]
+    public void High_ratio_slow_to_fast_raw_dac_jump_splits_on_the_exact_boundary_and_deduplicates_repeats()
+    {
+        // Slow 5512.5 Hz hit (step 8, 300 bytes) immediately followed by a fast 22050 Hz hit
+        // (step 2, 400 bytes) with no pause or 0xE0 seek, then the same fast hit played standalone.
+        // Splitting on the exact boundary keeps the fast hit's leading bytes clean so it deduplicates.
+        var slowKick = TestVgm.SyntheticKickPcm(rateHz: 5512.5, length: 300);
+        var fastSnare = TestVgm.SyntheticSnarePcm(seed: 13, length: 400);
+
+        var stream = new List<byte>();
+        stream.AddRange(TestVgm.Ym(0, 0x2B, 0x80));
+        stream.AddRange(TestVgm.Ym(1, 0xB6, 0xC0));
+        AppendRawDac(stream, slowKick, waitSamples: 8);
+        AppendRawDac(stream, fastSnare, waitSamples: 2);
+        AppendWait(stream, 1500);
+        AppendRawDac(stream, fastSnare, waitSamples: 2);
+        AppendWait(stream, 1500);
+
+        var source = BuildRawMdVgm(stream, ymClock: 7670454, psgClock: 3579545, rateHz: 60);
+
+        var analyzed = VgmConverter.AnalyzeDpcm(source);
+        Assert.Equal(2, analyzed.Count);
+        Assert.Equal(300, analyzed[0].Length);
+        Assert.Equal(400, analyzed[1].Length);
+
+        var toNes = VgmConverter.Convert(source, SoundChip.Nes2A03);
+        var dmc = toNes.Report["dmc"]!.AsObject();
+        Assert.Equal(2, dmc["samples"]!.GetValue<int>());
+        Assert.Equal(3, dmc["hits"]!.GetValue<int>());
+    }
+
+    private static (int FNum, int Block) EncodeFmFreq(double hz, double clockHz)
+    {
+        for (var block = 0; block <= 7; block++)
+        {
+            var fnum = Math.Round(hz * 144.0 * (1 << (21 - block)) / clockHz);
+            if (fnum <= 2047)
+            {
+                return ((int)Math.Max(1, fnum), block);
+            }
+        }
+
+        return (2047, 7);
+    }
+
+    private static void AppendRawDac(List<byte> target, byte[] pcm, int waitSamples, int stallAtIndex = -1, int stallSamples = 0)
+    {
+        for (var i = 0; i < pcm.Length; i++)
+        {
+            target.AddRange(TestVgm.Ym(0, 0x2A, pcm[i]));
+            var wait = i == stallAtIndex ? stallSamples : waitSamples;
+            AppendWait(target, wait);
+        }
+    }
+
+    private static void AppendWait(List<byte> target, int samples)
+    {
+        if (samples <= 0)
+        {
+            return;
+        }
+
+        if (samples <= 16)
+        {
+            target.Add((byte)(0x70 + samples - 1));
+            return;
+        }
+
+        while (samples > 0)
+        {
+            var chunk = Math.Min(samples, 65535);
+            target.Add(0x61);
+            target.Add((byte)(chunk & 0xFF));
+            target.Add((byte)(chunk >> 8));
+            samples -= chunk;
+        }
+    }
+
+    private static byte[] BuildRawMdVgm(List<byte> commands, uint ymClock, uint psgClock, uint rateHz)
+    {
+        var body = new List<byte>(commands) { 0x66 };
+        var header = new byte[0x100];
+        "Vgm "u8.CopyTo(header);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(0x04), (uint)(header.Length + body.Count - 4));
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(0x08), 0x161);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(0x0C), psgClock);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(0x24), rateHz);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(0x28), 0x0009);
+        header[0x2A] = 16;
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(0x2C), ymClock);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(0x34), 0x100 - 0x34);
+        return [.. header, .. body];
+    }
 }

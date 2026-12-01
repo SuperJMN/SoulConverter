@@ -813,14 +813,15 @@ internal static class MdWriter
 
             if (!initialized)
             {
-                // Metallic 4-op hi-hat / crash on Algorithm 2: (S1[FB=7] + (S2 -> S3)) -> S4.
-                // High inharmonic MUL ratios (13, 7, 11, 15) + max feedback create shimmering cymbal partials.
-                WriteOperator(events, ref sequence, sample, port, 0x00 + chOffset, mul: 13, tl: 4, ar: 31, d1r: 16, d2r: 10, sl: 15, rr: 14);
-                WriteOperator(events, ref sequence, sample, port, 0x08 + chOffset, mul: 7, tl: 8, ar: 31, d1r: 18, d2r: 10, sl: 15, rr: 14);
-                WriteOperator(events, ref sequence, sample, port, 0x04 + chOffset, mul: 11, tl: 8, ar: 31, d1r: 18, d2r: 10, sl: 15, rr: 14);
-                WriteOperator(events, ref sequence, sample, port, 0x0C + chOffset, mul: 15, tl: tl, ar: 31, d1r: d1r, d2r: 12, sl: 15, rr: 14);
+                // Metallic bronze 4-op hi-hat on Algorithm 2: (S1[FB=5] + (S2 -> S3)) -> S4.
+                // Moderate modulator TLs (22-28) + FB=5 keep clear metallic cymbal shimmer instead
+                // of turning into a harsh chaotic white-noise wash that sounds like 8-bit PSG noise.
+                WriteOperator(events, ref sequence, sample, port, 0x00 + chOffset, mul: 13, tl: 24, ar: 31, d1r: 18, d2r: 12, sl: 15, rr: 14);
+                WriteOperator(events, ref sequence, sample, port, 0x08 + chOffset, mul: 7, tl: 28, ar: 31, d1r: 20, d2r: 12, sl: 15, rr: 14);
+                WriteOperator(events, ref sequence, sample, port, 0x04 + chOffset, mul: 11, tl: 22, ar: 31, d1r: 20, d2r: 12, sl: 15, rr: 14);
+                WriteOperator(events, ref sequence, sample, port, 0x0C + chOffset, mul: 15, tl: tl, ar: 31, d1r: d1r, d2r: 14, sl: 15, rr: 14);
 
-                events.Add(MdEvent.Ym(sample, sequence++, port, 0xB0 + chOffset, (7 << 3) | 0x02));
+                events.Add(MdEvent.Ym(sample, sequence++, port, 0xB0 + chOffset, (5 << 3) | 0x02));
                 events.Add(MdEvent.Ym(sample, sequence++, port, 0xB4 + chOffset, pan));
 
                 var (fnum, block) = Ym2612.EncodeFrequency(MdDrumKit.HatBaseFrequencyHz, FmClock);

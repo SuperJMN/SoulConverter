@@ -90,7 +90,8 @@ internal static class MdDrumClassifier
 {
     private const double LowRateCeilingHz = 2400.0;
     private const double HighRateFloorSnHz = 6500.0;
-    private const double HighRateFloorPsgHz = 11500.0;
+    private const double HighRateFloorDmgHz = 11500.0;
+    private const double HighRateFloorNesHz = 24000.0;
     private const double ShortBurstSeconds = 0.055;
     private const double ShortEffectiveSeconds = 0.040;
     private const double ShortEffectiveMaxTotalSeconds = 0.068;
@@ -544,7 +545,12 @@ internal static class MdDrumClassifier
         var startRateHz = frames[run.StartFrame].Noise.ClockRateHz;
         var endRateHz = frames[run.EndFrame - 1].Noise.ClockRateHz;
         var sweptDownSnare = durationSec > ShortBurstSeconds && endRateHz <= startRateHz * 0.40;
-        var highRateHz = timeline.Source == SoundChip.Sn76489 ? HighRateFloorSnHz : HighRateFloorPsgHz;
+        var highRateHz = timeline.Source switch
+        {
+            SoundChip.Sn76489 => HighRateFloorSnHz,
+            SoundChip.Nes2A03 => HighRateFloorNesHz,
+            _ => HighRateFloorDmgHz,
+        };
         NoiseDrumRole role;
         if (sweptDownSnare)
         {

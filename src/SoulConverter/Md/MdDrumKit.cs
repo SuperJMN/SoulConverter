@@ -31,15 +31,15 @@ internal static class MdDrumKit
     public const double DacRateHz = VgmLog.SampleRate / (double)DacStepSamples; // 11025 Hz
 
     // Metallic FM hi-hat / crash base pitch (Hz) before inharmonic MUL multipliers (13, 7, 11, 15).
-    public const double HatBaseFrequencyHz = 740.0;
+    public const double HatBaseFrequencyHz = 980.0;
 
-    // Carrier D1R rates for closed (~30 ms to -48 dB) vs. open/crash (~230 ms to -48 dB) hi-hat decay.
-    public const int ClosedHatDecay1Rate = 24;
-    public const int OpenHatDecay1Rate = 17;
+    // Carrier D1R rates for closed (~25 ms to -48 dB) vs. open/crash (~115 ms to -48 dB) hi-hat decay.
+    public const int ClosedHatDecay1Rate = 25;
+    public const int OpenHatDecay1Rate = 20;
 
     // Mix levels for FM drums relative to melodic FM voices: tuck metallic hats back so they sit
-    // like crisp studio hi-hats instead of clanging over the melody.
-    public const double HatMixGain = 0.62;
+    // like crisp bronze studio hi-hats instead of a chaotic noise wash.
+    public const double HatMixGain = 0.52;
     public const double TomMixGain = 0.90;
 
     // Tom pitch-drop envelope: starts ~4.3 semitones sharp and settles to target pitch over ~36 ms.
@@ -163,14 +163,15 @@ internal static class MdDrumKit
         {
             var t = i / DacRateHz;
 
-            // Tight struck drumhead + inharmonic circular-membrane modes (fast decay, zero synth beep).
-            var headFreq = 158.0 + (78.0 * Math.Exp(-t / 0.007));
+            // Punchy 80s snare shell ("thwack/pock") dropping 255 -> 175 Hz with woody membrane
+            // modes: strong enough to read immediately as a real acoustic snare instead of noise.
+            var headFreq = 175.0 + (80.0 * Math.Exp(-t / 0.011));
             headPhase += (2.0 * Math.PI * headFreq) / DacRateHz;
             mode1Phase += (2.0 * Math.PI * (headFreq * 1.59)) / DacRateHz;
             mode2Phase += (2.0 * Math.PI * (headFreq * 2.14)) / DacRateHz;
-            var head = (Math.Sin(headPhase) * Math.Exp(-t / 0.016) * 0.48)
-                + (Math.Sin(mode1Phase) * Math.Exp(-t / 0.010) * 0.18)
-                + (Math.Sin(mode2Phase) * Math.Exp(-t / 0.007) * 0.10);
+            var head = (Math.Sin(headPhase) * Math.Exp(-t / 0.036) * 0.85)
+                + (Math.Sin(mode1Phase) * Math.Exp(-t / 0.018) * 0.28)
+                + (Math.Sin(mode2Phase) * Math.Exp(-t / 0.011) * 0.14);
 
             var white = NextNoise(ref state);
             hpWire = hpWireAlpha * (hpWire + white - prevNoise);
@@ -179,7 +180,7 @@ internal static class MdDrumKit
             lpRoom += lpRoomAlpha * (hpRoom - lpRoom);
 
             // Initial sharp stick + wire crack in the first ~18 ms.
-            var snap = hpWire * Math.Exp(-t / 0.014) * 0.95;
+            var snap = hpWire * Math.Exp(-t / 0.015) * 0.85;
 
             // Feed band-shaped noise into the multi-tap room buffer.
             roomDry[i] = lpRoom;
@@ -193,19 +194,19 @@ internal static class MdDrumKit
                 }
             }
 
-            // Classic 80s gated reverb envelope: holds wide and thick until ~115 ms, then gates shut.
+            // Classic 80s gated reverb envelope: holds wide behind the shell punch until ~105 ms, then gates shut.
             double gateEnv;
-            if (t < 0.115)
+            if (t < 0.105)
             {
-                gateEnv = 0.72 + (0.28 * Math.Exp(-t / 0.045));
+                gateEnv = 0.65 + (0.35 * Math.Exp(-t / 0.040));
             }
             else
             {
-                var gateProgress = Math.Clamp((t - 0.115) / 0.082, 0.0, 1.0);
-                gateEnv = 0.74 * Math.Pow(1.0 - gateProgress, 2.2);
+                var gateProgress = Math.Clamp((t - 0.105) / 0.075, 0.0, 1.0);
+                gateEnv = 0.67 * Math.Pow(1.0 - gateProgress, 2.4);
             }
 
-            var gatedRoom = room * gateEnv * 0.62;
+            var gatedRoom = room * gateEnv * 0.44;
             rawBuffer[i] = head + snap + gatedRoom;
         }
 

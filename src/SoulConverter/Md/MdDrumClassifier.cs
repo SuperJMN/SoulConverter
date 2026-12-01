@@ -421,8 +421,13 @@ internal static class MdDrumClassifier
             var modeChanged = noise.Short != prevShort;
             var hasDecayed = prevLevel < runPeak * 0.85;
             var upwardJump = prevLevel < runPeak * 0.82 && level >= prevLevel * 1.60 && (level - prevLevel) >= 0.08;
-            var bigRateJump = rateDiffOctaves >= 0.85 || (rateDiffOctaves >= 0.55 && (level >= prevLevel || noise.Retriggered));
+
+            // Some NES drivers (e.g. Capcom's sweeping snare) step the noise rate smoothly downward
+            // every tick while volume decays; keep that sweep as one snare instead of slicing it up.
+            var downwardSweep = rate < prevRate && level <= prevLevel && rateDiffOctaves < 1.1;
+            var bigRateJump = !downwardSweep && (rateDiffOctaves >= 0.85 || (rateDiffOctaves >= 0.55 && (level >= prevLevel || noise.Retriggered)));
             var retriggerSplit = noise.Retriggered
+                && !downwardSweep
                 && (level > prevLevel * 1.15
                     || rateDiffOctaves >= 0.25
                     || modeChanged
@@ -536,9 +541,16 @@ internal static class MdDrumClassifier
         }
 
         // 2. Classify the percussive burst by clock rate band, decay duration, and short/periodic mode.
+        var startRateHz = frames[run.StartFrame].Noise.ClockRateHz;
+        var endRateHz = frames[run.EndFrame - 1].Noise.ClockRateHz;
+        var sweptDownSnare = durationSec > ShortBurstSeconds && endRateHz <= startRateHz * 0.40;
         var highRateHz = timeline.Source == SoundChip.Sn76489 ? HighRateFloorSnHz : HighRateFloorPsgHz;
         NoiseDrumRole role;
-        if (repRateHz <= LowRateCeilingHz)
+        if (sweptDownSnare)
+        {
+            role = NoiseDrumRole.Snare;
+        }
+        else if (repRateHz <= LowRateCeilingHz)
         {
             // Low periodic SN76489 noise is typically a pitched bass voice, not a kick drum.
             role = isShort && timeline.Source == SoundChip.Sn76489

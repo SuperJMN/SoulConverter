@@ -31,15 +31,16 @@ internal static class MdDrumKit
     public const double DacRateHz = VgmLog.SampleRate / (double)DacStepSamples; // 11025 Hz
 
     // Metallic FM hi-hat / crash base pitch (Hz) before inharmonic MUL multipliers (13, 7, 11, 15).
-    public const double HatBaseFrequencyHz = 580.0;
+    public const double HatBaseFrequencyHz = 740.0;
 
-    // Carrier D1R rates for closed (~38 ms to -48 dB) vs. open/crash (~230 ms to -48 dB) hi-hat decay.
-    public const int ClosedHatDecay1Rate = 22;
+    // Carrier D1R rates for closed (~30 ms to -48 dB) vs. open/crash (~230 ms to -48 dB) hi-hat decay.
+    public const int ClosedHatDecay1Rate = 24;
     public const int OpenHatDecay1Rate = 17;
 
-    // Mix levels for FM drums relative to melodic FM voices.
-    public const double HatMixGain = 0.95;
-    public const double TomMixGain = 0.95;
+    // Mix levels for FM drums relative to melodic FM voices: tuck metallic hats back so they sit
+    // like crisp studio hi-hats instead of clanging over the melody.
+    public const double HatMixGain = 0.62;
+    public const double TomMixGain = 0.90;
 
     // Tom pitch-drop envelope: starts ~4.3 semitones sharp and settles to target pitch over ~36 ms.
     public static readonly (int OffsetSamples, double PitchRatio)[] TomPitchSteps =
@@ -50,8 +51,8 @@ internal static class MdDrumKit
         (1588, 1.00),  // +36 ms
     ];
 
-    private const double KickDurationSeconds = 0.135;
-    private const double SnareDurationSeconds = 0.165;
+    private const double KickDurationSeconds = 0.145;
+    private const double SnareDurationSeconds = 0.215;
     private const double SoftVelocityMax = 0.42;
     private const double MediumVelocityMax = 0.74;
 
@@ -125,46 +126,98 @@ internal static class MdDrumKit
         return pcm;
     }
 
-    // Classic Genesis-style punchy snare: resonant ~185 Hz drum shell + 330 Hz overtone +
-    // bright high-passed snare-wire noise crack + smooth fade to 0x80.
+    // Classic 80s gated-reverb Genesis snare (LinnDrum / Streets of Rage style):
+    // short acoustic drumhead thwack (no long electronic sine beep) + crisp snare-wire slap +
+    // dense multi-tap room noise inside a flat-top gated envelope that slams shut cleanly.
     private static byte[] SynthesizeSnare(double gain)
     {
         var length = (int)Math.Round(SnareDurationSeconds * DacRateHz);
         var pcm = new byte[length];
-        var bodyPhase = 0.0;
-        var overtonePhase = 0.0;
-        var fadeSamples = (int)Math.Round(0.016 * DacRateHz);
+        var rawBuffer = new double[length];
+        var headPhase = 0.0;
+        var mode1Phase = 0.0;
+        var mode2Phase = 0.0;
+        var fadeSamples = (int)Math.Round(0.018 * DacRateHz);
         var state = 0x534E4152u; // deterministic PRNG state
         var prevNoise = 0.0;
-        var hpPrev = 0.0;
+        var hpWire = 0.0;
+        var hpRoom = 0.0;
+        var lpRoom = 0.0;
 
-        // 1-pole high-pass (~1100 Hz at 11025 Hz) so snare wires stay crisp and don't muddy the low end.
-        const double hpAlpha = 0.58;
+        // High-pass for crisp snare wire slap (~1.6 kHz) and band-shaped room noise (~550 Hz - 4.2 kHz).
+        const double hpWireAlpha = 0.48;
+        const double hpRoomAlpha = 0.74;
+        const double lpRoomAlpha = 0.72;
 
+        // Early room reflections (in samples at 11025 Hz: ~9, 17, 29, 43 ms) for 80s room density.
+        ReadOnlySpan<(int Delay, double Weight)> taps =
+        [
+            (99, 0.42),
+            (187, 0.34),
+            (320, 0.26),
+            (474, 0.20),
+        ];
+
+        var roomDry = new double[length];
         for (var i = 0; i < length; i++)
         {
             var t = i / DacRateHz;
 
-            // Drum shell tone dropping from ~255 Hz to ~180 Hz.
-            var bodyFreq = 180.0 + (75.0 * Math.Exp(-t / 0.009));
-            bodyPhase += (2.0 * Math.PI * bodyFreq) / DacRateHz;
-            overtonePhase += (2.0 * Math.PI * 335.0) / DacRateHz;
-            var shell = (Math.Sin(bodyPhase) * Math.Exp(-t / 0.028) * 0.68)
-                + (Math.Sin(overtonePhase) * Math.Exp(-t / 0.017) * 0.24);
+            // Tight struck drumhead + inharmonic circular-membrane modes (fast decay, zero synth beep).
+            var headFreq = 158.0 + (78.0 * Math.Exp(-t / 0.007));
+            headPhase += (2.0 * Math.PI * headFreq) / DacRateHz;
+            mode1Phase += (2.0 * Math.PI * (headFreq * 1.59)) / DacRateHz;
+            mode2Phase += (2.0 * Math.PI * (headFreq * 2.14)) / DacRateHz;
+            var head = (Math.Sin(headPhase) * Math.Exp(-t / 0.016) * 0.48)
+                + (Math.Sin(mode1Phase) * Math.Exp(-t / 0.010) * 0.18)
+                + (Math.Sin(mode2Phase) * Math.Exp(-t / 0.007) * 0.10);
 
-            // Bright high-passed snare wires.
             var white = NextNoise(ref state);
-            var hp = hpAlpha * (hpPrev + white - prevNoise);
+            hpWire = hpWireAlpha * (hpWire + white - prevNoise);
+            hpRoom = hpRoomAlpha * (hpRoom + white - prevNoise);
             prevNoise = white;
-            hpPrev = hp;
-            var wires = hp * Math.Exp(-t / 0.052) * 0.92;
+            lpRoom += lpRoomAlpha * (hpRoom - lpRoom);
 
+            // Initial sharp stick + wire crack in the first ~18 ms.
+            var snap = hpWire * Math.Exp(-t / 0.014) * 0.95;
+
+            // Feed band-shaped noise into the multi-tap room buffer.
+            roomDry[i] = lpRoom;
+            var room = lpRoom;
+            for (var tap = 0; tap < taps.Length; tap++)
+            {
+                var idx = i - taps[tap].Delay;
+                if (idx >= 0)
+                {
+                    room += roomDry[idx] * taps[tap].Weight;
+                }
+            }
+
+            // Classic 80s gated reverb envelope: holds wide and thick until ~115 ms, then gates shut.
+            double gateEnv;
+            if (t < 0.115)
+            {
+                gateEnv = 0.72 + (0.28 * Math.Exp(-t / 0.045));
+            }
+            else
+            {
+                var gateProgress = Math.Clamp((t - 0.115) / 0.082, 0.0, 1.0);
+                gateEnv = 0.74 * Math.Pow(1.0 - gateProgress, 2.2);
+            }
+
+            var gatedRoom = room * gateEnv * 0.62;
+            rawBuffer[i] = head + snap + gatedRoom;
+        }
+
+        for (var i = 0; i < length; i++)
+        {
             var attack = i < 2 ? (i + 1) / 2.0 : 1.0;
             var remaining = length - 1 - i;
             var tail = remaining < fadeSamples ? 0.5 * (1.0 - Math.Cos(Math.PI * remaining / fadeSamples)) : 1.0;
 
-            var raw = Math.Tanh((shell + wires) * 1.25) * attack * tail * gain;
-            pcm[i] = ToUnsigned8(raw);
+            // Warm 80s console/DAC saturation.
+            var shaped = Math.Tanh(rawBuffer[i] * 1.35) * attack * tail * gain;
+            pcm[i] = ToUnsigned8(shaped);
         }
 
         return pcm;

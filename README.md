@@ -61,7 +61,7 @@ Está compilada para .NET 10.
 | `VgmConverter.AnalyzeDpcm(bytes)` | las muestras DPCM de un log de NES, decodificadas y clasificadas. |
 | `ConversionResult.Vgm`, `.Warnings`, `.IsSilent` | el log de destino, lo que se pierde (con un `Code` estable, ver `WarningCodes`) y si el resultado no suena nunca. |
 | `ConversionResult.Report`, `.Summary` | el informe completo como JSON y su versión en texto. |
-| `ConversionOptions` | `TickHz`, `VolumeMode`, `TransposeOutOfRange`, `Dpcm`, `DpcmRoles`, `Analyze`, `SourceName`. |
+| `ConversionOptions` | `TickHz`, `VolumeMode`, `TransposeOutOfRange`, `Dpcm`, `DpcmRoles`, `MegaDriveDrums`, `Analyze`, `SourceName`. |
 | `DemoSongs` | tres logs de NES sintéticos para probar. |
 | `WavFile`, `SpectrogramImage` | escriben los renders de `Analyze` como WAV y como PNG comparativo. |
 
@@ -92,6 +92,7 @@ soulconverter convert tema.gb.vgz -o tema.nes.vgz
 soulconverter convert tema.nes.vgz --to sms
 soulconverter convert tema.sms.vgm --to gb
 soulconverter convert tema.nes.vgz --to md
+soulconverter convert tema.sms.vgm --to md --md-drums kit
 soulconverter convert tema.md.vgz --to nes
 
 # Con informe JSON, WAVs de referencia y espectrograma comparativo
@@ -128,6 +129,7 @@ Desde el repositorio, sin instalar nada: `dotnet run --project src/SoulConverter
 | `--variants` | genera un fichero por estrategia (`tema.off.gb.vgm`, `tema.safe.sms.vgm`, …) y una tabla comparativa para destinos `gb` y `sms`. Respeta la extensión que pidas: con `-o tema.vgz` salen cuatro `.vgz`. |
 | `--dpcm-role ADDR=ROL` | corrige a mano la clasificación de una muestra, p. ej. `--dpcm-role 0xEA80=kick`. Repetible. |
 | `--dpcm-dump DIR` | escribe un WAV por muestra decodificada para comprobar la clasificación de oído (en logs de NES y Mega Drive). |
+| `--md-drums faithful\|kit` | en destino Mega Drive (`md`), elige entre traducción fiel 1:1 (`faithful`, por defecto) o mejorar la percusión de ruido 8-bit y DPCM a una batería sintetizada de Mega Drive (`kit`: bombo y caja PCM en CH6 DAC, charles/plato y timbales FM en CH4/CH5, manteniendo intactos el ruido sostenido y los bajos DPCM tonales). |
 | `--quiet` | solo imprime errores. |
 | `demo --song four-channel\|drum-kit\|sampled-bass` | cuál de los tres temas sintéticos escribir. |
 
@@ -219,6 +221,28 @@ punto de bucle (`0x1C`). El ruido se dirige al SN76489 integrado (usando el tono
 muestras DPCM de la NES se transcodifican a un banco PCM (`0x67` tipo `0x00`) y
 se reproducen de forma nativa en el canal 6 del YM2612 en modo DAC (`0x2B = 0x80`,
 `0xE0` y `0x80-0x8F`) sin robar ningún canal melódico.
+
+Con `--md-drums kit` (`ConversionOptions.MegaDriveDrums = MegaDriveDrums.Kit`),
+la percusión de 8 bits se mejora a una batería completa de 16 bits generada por
+procedimiento (sin muestras externas):
+
+- **Ruido percusivo (NES, Game Boy, SN76489)**: segmenta el canal de ruido en
+  golpes (por silencios, re-disparos, saltos bruscos de volumen o cambios de
+  frecuencia) y clasifica bombos, cajas, charles cerrados y charles
+  abiertos/platos según tasa de reloj, duración, forma de caída y modo corto.
+  El ruido sostenido o plano (viento, motores, efectos continuos) permanece sin
+  tocar en el SN76489 integrado.
+- **DPCM de la NES**: reutiliza el clasificador de muestras (`Dpcm.AnalyzeAll`
+  y `--dpcm-role`): bombos, cajas, charles y timbales se sustituyen por el kit
+  de Mega Drive, los bajos muestreados (`tonal`) se conservan tal cual como PCM
+  en el DAC y los artefactos de inicialización (`artifact`) se omiten.
+- **Reparto de canales sin robos**: bombos y cajas (en tres niveles de
+  intensidad) suenan como muestras PCM de 8 bits a 11025 Hz en el canal 6 DAC;
+  los charles metálicos (FM con multiplicadores inarmónicos y *feedback* máximo)
+  van al canal FM 4 libre y los timbales FM afinados al canal FM 5 libre, de
+  modo que las voces melódicas (FM 1-3) nunca se roban y los charles jamás
+  cortan bombos ni cajas. El informe añade la sección `md_drums` con el desglose
+  por rol.
 
 ### Desde la Mega Drive (reducción de polifonía)
 

@@ -839,6 +839,417 @@ public sealed class MegaDriveTests
         Assert.InRange(pulse1Vol, 7, 11); // attenuated below full-scale 15 to match ducked triangle and DPCM
     }
 
+    [Fact]
+    public void Eight_bit_noise_drums_upgrade_to_dac_kick_snare_and_fm_hats_without_stealing_melodic_channels()
+    {
+        // Three continuous SN76489 melodic tones occupy FM CH1..CH3 throughout, while the noise
+        // channel plays: kick (low rate, decaying), closed hat (high rate, 2 frames), snare
+        // (mid rate, decaying), and open hat (high rate, longer decay).
+        var p0 = Psg.Period(440.0);
+        var p1 = Psg.Period(329.63);
+        var p2 = Psg.Period(130.81);
+        var frames = Enumerable.Range(0, 48).Select(_ => new List<int>()).ToArray();
+
+        frames[0].AddRange([0x80 | (p0 & 0x0F), p0 >> 4, 0x92]);
+        frames[0].AddRange([0xA0 | (p1 & 0x0F), p1 >> 4, 0xB3]);
+        frames[0].AddRange([0xC0 | (p2 & 0x0F), p2 >> 4, 0xD2]);
+
+        // Frame 2: low-rate noise kick (0xE6 = 1748 Hz white), decaying over 6 frames.
+        frames[2].AddRange([0xE6, 0xF1]);
+        frames[4].Add(0xF5);
+        frames[6].Add(0xFA);
+        frames[8].Add(0xFF);
+
+        // Frame 12: high-rate closed hi-hat (0xE4 = 6991 Hz white), 2 frames (~33 ms).
+        frames[12].AddRange([0xE4, 0xF2]);
+        frames[14].Add(0xFF);
+
+        // Frame 18: mid-rate snare (0xE5 = 3496 Hz white), decaying over 8 frames (~133 ms).
+        frames[18].AddRange([0xE5, 0xF1]);
+        frames[20].Add(0xF4);
+        frames[22].Add(0xF8);
+        frames[24].Add(0xFC);
+        frames[26].Add(0xFF);
+
+        // Frame 30: high-rate open hi-hat (0xE4 = 6991 Hz white), decaying over 9 frames (~150 ms).
+        frames[30].AddRange([0xE4, 0xF1]);
+        frames[33].Add(0xF5);
+        frames[36].Add(0xF9);
+        frames[38].Add(0xFD);
+        frames[39].Add(0xFF);
+
+        var source = TestVgm.Sn([.. frames.Select(f => f.ToArray())]);
+        var kit = VgmConverter.Convert(source, SoundChip.MegaDriveYm2612, new ConversionOptions { MegaDriveDrums = MegaDriveDrums.Kit, Analyze = true });
+
+        Assert.False(kit.IsSilent);
+        var drums = kit.Report["md_drums"]!.AsObject();
+        Assert.Equal("kit", drums["mode"]!.GetValue<string>());
+        Assert.Equal(1, drums["kick"]!.GetValue<int>());
+        Assert.Equal(1, drums["snare"]!.GetValue<int>());
+        Assert.Equal(1, drums["closed_hat"]!.GetValue<int>());
+        Assert.Equal(1, drums["open_hat"]!.GetValue<int>());
+        Assert.Equal(0, drums["passthrough_noise"]!.GetValue<int>());
+        Assert.Contains("Mega Drive drum kit", kit.Summary, StringComparison.Ordinal);
+
+        // Independent VGM inspection: CH6 DAC bank carries kick + snare; CH4 FM carries both hats; PSG untouched.
+        var bank = TestVgm.PcmBank(kit.Vgm);
+        Assert.NotEmpty(bank);
+        var writes = TestVgm.AllWrites(kit.Vgm);
+        Assert.Contains(writes, w => w.Command == 0x52 && w.Register == 0x2B && w.Value == 0x80); // DAC on
+        var seeks = writes.Where(w => w.Command == 0xE0).ToList();
+        Assert.Equal(2, seeks.Count);
+        Assert.Equal(2 * TestVgm.FrameSamples, seeks[0].Sample);
+        Assert.Equal(18 * TestVgm.FrameSamples, seeks[1].Sample);
+        Assert.NotEqual(seeks[0].Value, seeks[1].Value); // distinct kick and snare slices in PCM bank
+        Assert.Contains(writes, w => w.Command == 0x84); // 11025 Hz DAC step
+
+        // Hats play on spare FM CH4 (keyCode 4 -> 0xF4), with closed hat decaying faster than open hat,
+        // and a hardware-safe key-off gap (>= 2 samples) preceding the second key-on.
+        var hatKeyOns = writes.Where(w => w.Command == 0x52 && w.Register == 0x28 && w.Value == 0xF4).ToList();
+        Assert.Equal(2, hatKeyOns.Count);
+        Assert.Equal(12 * TestVgm.FrameSamples, hatKeyOns[0].Sample);
+        Assert.Equal(30 * TestVgm.FrameSamples, hatKeyOns[1].Sample);
+        var hatKeyOff = Assert.Single(writes, w => w.Command == 0x52 && w.Register == 0x28 && w.Value == 0x04);
+        Assert.True(hatKeyOns[1].Sample - hatKeyOff.Sample >= 2, $"FM key-off ({hatKeyOff.Sample}) must precede key-on ({hatKeyOns[1].Sample}) by >= 2 samples for real YM2612 hardware");
+        var hatD1rs = writes.Where(w => w.Command == 0x53 && w.Register == 0x16C).Select(w => w.Value).ToList();
+        Assert.True(hatD1rs[0] > hatD1rs[^1], $"closed hat D1R ({hatD1rs[0]}) should decay faster than open hat D1R ({hatD1rs[^1]})");
+
+        // Melodic CH1..CH3 key on once at sample 0 and are never stolen for percussion.
+        Assert.Single(writes, w => w.Command == 0x52 && w.Register == 0x28 && w.Value == 0x90);
+        Assert.Single(writes, w => w.Command == 0x52 && w.Register == 0x28 && w.Value == 0x91);
+        Assert.Single(writes, w => w.Command == 0x52 && w.Register == 0x28 && w.Value == 0x92);
+        Assert.DoesNotContain(writes, w => w.Command == 0x50); // no raw PSG noise emitted when all noise upgraded
+
+        // Analyze render works cleanly and has audible output.
+        Assert.NotNull(kit.TargetAudio);
+        Assert.Contains(kit.TargetAudio!, sample => Math.Abs(sample) > 0.05);
+    }
+
+    [Fact]
+    public void Sustained_non_percussive_noise_passes_through_to_sn76489_untouched()
+    {
+        // Frames 0..19: flat sustained wind/engine noise (0xE5, atten=2).
+        // Frames 22..29: decaying snare burst (0xE5, atten=1 -> 12 -> 15).
+        var frames = Enumerable.Range(0, 34).Select(_ => new List<int>()).ToArray();
+        frames[0].AddRange([0xE5, 0xF2]);
+        frames[20].Add(0xFF);
+        frames[22].AddRange([0xE5, 0xF1]);
+        frames[24].Add(0xF5);
+        frames[26].Add(0xF9);
+        frames[28].Add(0xFD);
+        frames[30].Add(0xFF);
+
+        var source = TestVgm.Sn([.. frames.Select(f => f.ToArray())]);
+        var kit = VgmConverter.Convert(source, SoundChip.MegaDriveYm2612, new ConversionOptions { MegaDriveDrums = MegaDriveDrums.Kit });
+
+        var drums = kit.Report["md_drums"]!.AsObject();
+        Assert.Equal(1, drums["passthrough_noise"]!.GetValue<int>());
+        Assert.Equal(1, drums["snare"]!.GetValue<int>());
+
+        var writes = TestVgm.AllWrites(kit.Vgm);
+        // Sustained wind stays on SN76489 at sample 0 and mutes at frame 20; never fires on PSG at frame 22.
+        Assert.Contains(writes, w => w.Command == 0x50 && w.Sample == 0 && w.Value == 0xF2);
+        Assert.Contains(writes, w => w.Command == 0x50 && w.Sample == 20 * TestVgm.FrameSamples && w.Value == 0xFF);
+        Assert.DoesNotContain(writes, w => w.Command == 0x50 && w.Sample >= 22 * TestVgm.FrameSamples && (w.Value & 0xF0) == 0xF0 && (w.Value & 0x0F) < 15);
+        // Upgraded snare triggers on CH6 DAC at frame 22.
+        Assert.Single(writes, w => w.Command == 0xE0 && w.Sample == 22 * TestVgm.FrameSamples);
+    }
+
+    [Fact]
+    public void Back_to_back_noise_hits_split_on_volume_jumps_and_scale_dac_velocity()
+    {
+        // Loud snare (atten=0 -> 14) immediately followed without silence by a soft ghost snare (atten=8 -> 14 -> 15).
+        var frames = Enumerable.Range(0, 20).Select(_ => new List<int>()).ToArray();
+        frames[0].AddRange([0xE5, 0xF0]);
+        frames[2].Add(0xF4);
+        frames[4].Add(0xF8);
+        frames[6].Add(0xFC);
+        frames[7].Add(0xFE);
+        frames[8].Add(0xF8); // sharp upward jump from atten=14 to atten=8 (soft ghost snare)
+        frames[10].Add(0xFA);
+        frames[12].Add(0xFC);
+        frames[14].Add(0xFE);
+        frames[16].Add(0xFF);
+
+        var source = TestVgm.Sn([.. frames.Select(f => f.ToArray())]);
+        var kit = VgmConverter.Convert(source, SoundChip.MegaDriveYm2612, new ConversionOptions { MegaDriveDrums = MegaDriveDrums.Kit });
+
+        var drums = kit.Report["md_drums"]!.AsObject();
+        Assert.Equal(2, drums["snare"]!.GetValue<int>());
+        Assert.Equal(0, drums["passthrough_noise"]!.GetValue<int>());
+
+        var bank = TestVgm.PcmBank(kit.Vgm);
+        var seeks = TestVgm.AllWrites(kit.Vgm).Where(w => w.Command == 0xE0).ToList();
+        Assert.Equal(2, seeks.Count);
+        Assert.Equal(0, seeks[0].Sample);
+        Assert.Equal(8 * TestVgm.FrameSamples, seeks[1].Sample);
+        Assert.NotEqual(seeks[0].Value, seeks[1].Value); // two velocity tiers in PCM bank
+
+        var loudLen = seeks[1].Value - seeks[0].Value;
+        var loudPeak = bank.Skip(seeks[0].Value).Take(loudLen).Max(b => Math.Abs(b - 128));
+        var softPeak = bank.Skip(seeks[1].Value).Max(b => Math.Abs(b - 128));
+        Assert.True(loudPeak > softPeak + 20, $"loud snare peak ({loudPeak}) should clearly exceed soft ghost snare peak ({softPeak})");
+    }
+
+    [Fact]
+    public void Nes_dpcm_drum_kit_upgrades_cleanly_preserving_loop_while_faithful_mode_stays_verbatim()
+    {
+        var source = DemoSongs.DrumKit(loop: true);
+
+        var faithful = VgmConverter.Convert(source, SoundChip.MegaDriveYm2612);
+        var kit = VgmConverter.Convert(source, SoundChip.MegaDriveYm2612, new ConversionOptions { MegaDriveDrums = MegaDriveDrums.Kit, Analyze = true });
+
+        // Faithful default mode is untouched: no md_drums section, all 16 hits stay on DAC, zero FM CH4 writes.
+        Assert.Null(faithful.Report["md_drums"]);
+        Assert.Equal(16, faithful.Report["dac"]!["hits"]!.GetValue<int>());
+        Assert.DoesNotContain(TestVgm.AllWrites(faithful.Vgm), w => w.Command == 0x52 && w.Register == 0x28 && w.Value == 0xF4);
+
+        // Kit mode upgrades kick/snare to procedural DAC and hats to FM CH4, preserving exact loop and duration.
+        var drums = kit.Report["md_drums"]!.AsObject();
+        Assert.Equal(4, drums["kick"]!.GetValue<int>());
+        Assert.Equal(4, drums["snare"]!.GetValue<int>());
+        Assert.Equal(8, drums["closed_hat"]!.GetValue<int>());
+        Assert.Equal(0, drums["verbatim_dac"]!.GetValue<int>());
+        Assert.Equal(8, kit.Report["dac"]!["hits"]!.GetValue<int>()); // 4 kicks + 4 snares on CH6 DAC
+        Assert.Equal(8, TestVgm.AllWrites(kit.Vgm).Count(w => w.Command == 0x52 && w.Register == 0x28 && w.Value == 0xF4)); // 8 hats on FM CH4
+
+        Assert.Equal(TestVgm.LoopSample(source), TestVgm.LoopSample(kit.Vgm));
+        Assert.Equal(TestVgm.TotalSamples(source), TestVgm.TotalSamples(kit.Vgm));
+        Assert.True(kit.Report["metrics"]!["spectral_correlation"]!.GetValue<double>() > 0.85, kit.Summary);
+    }
+
+    [Fact]
+    public void Nes_dpcm_tom_and_simultaneous_noise_hat_upgrade_without_fighting_on_dac_and_skip_artifacts()
+    {
+        // Build a synthetic NES log with:
+        // - 0xC000: kick sample (from DemoSongs.DrumKit)
+        // - 0xC200: synthetic decaying pitched tom sample (300 -> 210 Hz downward sweep -> DpcmRole.Tom)
+        // - 0xC400: one-way ramp artifact (0xFF bytes -> DpcmRole.Artifact, must be skipped)
+        // - Frame 1: DPCM kick + simultaneous 1-frame high-rate NES noise hat ($400E = 3, 55.9 kHz)
+        // - Frame 16: DPCM tom -> FM CH5 with downward pitch drop
+        // - Frame 32: artifact sample -> skipped
+        var kickBytes = TestVgm.NesDmcBlocks(DemoSongs.DrumKit())[0].Payload;
+        var tomBytes = TestVgm.SyntheticNesDmcTom(byteLength: 321); // ~77 ms at rate 15 (33144 Hz)
+        var artifactBytes = Enumerable.Repeat((byte)0xFF, 65).ToArray();
+        var kickLenReg = (kickBytes.Length - 1) / 16;
+        var tomLenReg = (tomBytes.Length - 1) / 16;
+        var artLenReg = (artifactBytes.Length - 1) / 16;
+
+        var frames = Enumerable.Range(0, 42).Select(_ => new List<(int, int)>()).ToArray();
+        frames[0].AddRange([(0x4015, 0x0F), (0x4017, 0x40)]);
+        // Frame 1: DPCM kick + 1-frame NES noise hi-hat on exact same tick
+        frames[1].AddRange([
+            (0x4010, 0x0F), (0x4012, 0x00), (0x4013, kickLenReg), (0x4015, 0x1F),
+            (0x400C, 0x1C), (0x400E, 0x03), (0x400F, 0xF8),
+        ]);
+        frames[2].Add((0x400C, 0x10)); // silence 1-frame hat
+        // Frame 16: pitched tom at 0xC200 ((0xC200 - 0xC000) / 64 = 8)
+        frames[16].AddRange([(0x4010, 0x0F), (0x4012, 0x08), (0x4013, tomLenReg), (0x4015, 0x0F), (0x4015, 0x1F)]);
+        // Frame 32: one-way ramp artifact at 0xC400 ((0xC400 - 0xC000) / 64 = 16)
+        frames[32].AddRange([(0x4010, 0x0F), (0x4012, 0x10), (0x4013, artLenReg), (0x4015, 0x0F), (0x4015, 0x1F)]);
+
+        var plain = TestVgm.Nes([.. frames.Select(f => f.ToArray())]);
+        byte[] blockKick = [0x67, 0x66, 0xC2, .. BitConverter.GetBytes((uint)(kickBytes.Length + 2)), 0x00, 0xC0, .. kickBytes];
+        byte[] blockTom = [0x67, 0x66, 0xC2, .. BitConverter.GetBytes((uint)(tomBytes.Length + 2)), 0x00, 0xC2, .. tomBytes];
+        byte[] blockArt = [0x67, 0x66, 0xC2, .. BitConverter.GetBytes((uint)(artifactBytes.Length + 2)), 0x00, 0xC4, .. artifactBytes];
+        byte[] source = [.. plain[..0x100], .. blockKick, .. blockTom, .. blockArt, .. plain[0x100..]];
+
+        var kit = VgmConverter.Convert(source, SoundChip.MegaDriveYm2612, new ConversionOptions { MegaDriveDrums = MegaDriveDrums.Kit });
+
+        var drums = kit.Report["md_drums"]!.AsObject();
+        Assert.Equal(1, drums["kick"]!.GetValue<int>());
+        Assert.Equal(1, drums["tom"]!.GetValue<int>());
+        Assert.Equal(1, drums["closed_hat"]!.GetValue<int>());
+        Assert.Equal(1, drums["skipped_artifacts"]!.GetValue<int>());
+
+        var writes = TestVgm.AllWrites(kit.Vgm);
+        // Frame 1 fires BOTH CH6 DAC kick and FM CH4 hat on the exact same sample without conflict.
+        Assert.Contains(writes, w => w.Command == 0xE0 && w.Sample == TestVgm.FrameSamples);
+        Assert.Contains(writes, w => w.Command == 0x52 && w.Register == 0x28 && w.Value == 0xF4 && w.Sample == TestVgm.FrameSamples);
+        // Frame 16 fires FM CH5 tom (keyCode 5 -> 0xF5) with pitch-drop frequency writes on port 1 0xA1 (0x1A1).
+        Assert.Single(writes, w => w.Command == 0x52 && w.Register == 0x28 && w.Value == 0xF5 && w.Sample == 16 * TestVgm.FrameSamples);
+        Assert.True(writes.Count(w => w.Command == 0x53 && w.Register == 0x1A1) >= 2, "FM tom should pitch-bend down on attack");
+        // Artifact at frame 32 produces no DAC seek.
+        Assert.DoesNotContain(writes, w => w.Command == 0xE0 && w.Sample >= 32 * TestVgm.FrameSamples);
+    }
+
+    [Fact]
+    public void Nes_tonal_sampled_bass_stays_verbatim_on_mega_drive_dac_in_kit_mode()
+    {
+        var source = DemoSongs.SampledBass();
+        var faithful = VgmConverter.Convert(source, SoundChip.MegaDriveYm2612);
+        var kit = VgmConverter.Convert(source, SoundChip.MegaDriveYm2612, new ConversionOptions { MegaDriveDrums = MegaDriveDrums.Kit });
+
+        Assert.False(kit.IsSilent);
+        var drums = kit.Report["md_drums"]!.AsObject();
+        Assert.Equal(11, drums["verbatim_dac"]!.GetValue<int>());
+        Assert.Equal(0, drums["kick"]!.GetValue<int>());
+        Assert.Equal(0, drums["snare"]!.GetValue<int>());
+        Assert.Equal(0, drums["tom"]!.GetValue<int>());
+        Assert.Equal(4, kit.Report["dac"]!["samples"]!.GetValue<int>());
+        Assert.Equal(11, kit.Report["dac"]!["hits"]!.GetValue<int>());
+        Assert.Equal(TestVgm.PcmBank(faithful.Vgm), TestVgm.PcmBank(kit.Vgm));
+    }
+
+    [Fact]
+    public void Noise_drum_during_verbatim_tonal_dpcm_bass_stays_on_sn76489_instead_of_cutting_the_bass()
+    {
+        // Take DemoSongs.SampledBass()'s tonal bass sample played at 4 rates (so it classifies as
+        // DpcmRole.Tonal) and trigger a mid-rate decaying noise snare while a bass note is playing.
+        var bassBlock = TestVgm.NesDmcBlocks(DemoSongs.SampledBass())[0];
+        var lenReg = (bassBlock.Payload.Length - 1) / 16;
+        var frames = Enumerable.Range(0, 56).Select(_ => new List<(int, int)>()).ToArray();
+        frames[0].AddRange([(0x4015, 0x0F), (0x4017, 0x40)]);
+        // Four distinct rates establish the bass as a melodic tonal instrument.
+        frames[1].AddRange([(0x4010, 0x0F), (0x4012, 0x00), (0x4013, lenReg), (0x4015, 0x1F)]);
+        frames[14].AddRange([(0x4010, 0x0E), (0x4012, 0x00), (0x4013, lenReg), (0x4015, 0x0F), (0x4015, 0x1F)]);
+        frames[27].AddRange([(0x4010, 0x0D), (0x4012, 0x00), (0x4013, lenReg), (0x4015, 0x0F), (0x4015, 0x1F)]);
+        frames[40].AddRange([(0x4010, 0x0C), (0x4012, 0x00), (0x4013, lenReg), (0x4015, 0x0F), (0x4015, 0x1F)]);
+        // Frame 3 (mid-way through the first tonal bass note): decaying mid-band NES noise snare ($400E = 10, 4710 Hz).
+        frames[3].AddRange([(0x400C, 0x1E), (0x400E, 0x0A), (0x400F, 0xF8)]);
+        frames[5].Add((0x400C, 0x19));
+        frames[7].Add((0x400C, 0x14));
+        frames[9].Add((0x400C, 0x10));
+
+        var plain = TestVgm.Nes([.. frames.Select(f => f.ToArray())]);
+        byte[] block = [0x67, 0x66, 0xC2, .. BitConverter.GetBytes((uint)(bassBlock.Payload.Length + 2)), 0x00, 0xC0, .. bassBlock.Payload];
+        byte[] source = [.. plain[..0x100], .. block, .. plain[0x100..]];
+
+        var kit = VgmConverter.Convert(source, SoundChip.MegaDriveYm2612, new ConversionOptions { MegaDriveDrums = MegaDriveDrums.Kit });
+
+        var drums = kit.Report["md_drums"]!.AsObject();
+        Assert.Equal(4, drums["verbatim_dac"]!.GetValue<int>());
+        Assert.Equal(0, drums["snare"]!.GetValue<int>());
+        Assert.Equal(1, drums["passthrough_noise"]!.GetValue<int>());
+
+        var writes = TestVgm.AllWrites(kit.Vgm);
+        // Only the 4 tonal bass seeks hit CH6 DAC; the snare stays on SN76489 so the bass is never cut off.
+        Assert.Equal(4, writes.Count(w => w.Command == 0xE0));
+        Assert.Contains(writes, w => w.Command == 0x50 && w.Sample == 3 * TestVgm.FrameSamples);
+    }
+
+    [Fact]
+    public void Simultaneous_dpcm_kick_and_noise_snare_keeps_snare_on_psg_while_same_role_merges_cleanly()
+    {
+        var kickBytes = TestVgm.NesDmcBlocks(DemoSongs.DrumKit())[0].Payload;
+        var kickLenReg = (kickBytes.Length - 1) / 16;
+
+        var frames = Enumerable.Range(0, 32).Select(_ => new List<(int, int)>()).ToArray();
+        frames[0].AddRange([(0x4015, 0x0F), (0x4017, 0x40)]);
+        // Frame 1: DPCM kick + full decaying noise snare ($400E = 10, 4710 Hz) on the same tick -> snare stays on PSG.
+        frames[1].AddRange([
+            (0x4010, 0x0F), (0x4012, 0x00), (0x4013, kickLenReg), (0x4015, 0x1F),
+            (0x400C, 0x1E), (0x400E, 0x0A), (0x400F, 0xF8),
+        ]);
+        frames[3].Add((0x400C, 0x19));
+        frames[5].Add((0x400C, 0x14));
+        frames[7].Add((0x400C, 0x10));
+        // Frame 16: DPCM kick + low decaying noise kick ($400E = 14, 880 Hz) on the same tick -> merged into DPCM kick.
+        frames[16].AddRange([
+            (0x4010, 0x0F), (0x4012, 0x00), (0x4013, kickLenReg), (0x4015, 0x0F), (0x4015, 0x1F),
+            (0x400C, 0x1E), (0x400E, 0x0E), (0x400F, 0xF8),
+        ]);
+        frames[18].Add((0x400C, 0x18));
+        frames[20].Add((0x400C, 0x13));
+        frames[22].Add((0x400C, 0x10));
+
+        var plain = TestVgm.Nes([.. frames.Select(f => f.ToArray())]);
+        byte[] block = [0x67, 0x66, 0xC2, .. BitConverter.GetBytes((uint)(kickBytes.Length + 2)), 0x00, 0xC0, .. kickBytes];
+        byte[] source = [.. plain[..0x100], .. block, .. plain[0x100..]];
+
+        var kit = VgmConverter.Convert(source, SoundChip.MegaDriveYm2612, new ConversionOptions { MegaDriveDrums = MegaDriveDrums.Kit });
+
+        var drums = kit.Report["md_drums"]!.AsObject();
+        Assert.Equal(2, drums["kick"]!.GetValue<int>());
+        Assert.Equal(1, drums["passthrough_noise"]!.GetValue<int>());
+        Assert.Equal(1, drums["merged_noise"]!.GetValue<int>());
+
+        var writes = TestVgm.AllWrites(kit.Vgm);
+        Assert.Equal(2, writes.Count(w => w.Command == 0xE0)); // 2 DPCM kicks, no duplicate same-tick DAC seeks
+        Assert.Contains(writes, w => w.Command == 0x50 && w.Sample == TestVgm.FrameSamples); // frame 1 noise snare preserved on PSG
+        Assert.DoesNotContain(writes, w => w.Command == 0x50 && w.Sample >= 16 * TestVgm.FrameSamples && (w.Value & 0xF0) == 0xF0 && (w.Value & 0x0F) < 15);
+    }
+
+    [Fact]
+    public void Procedural_dac_hit_crossing_loop_point_resyncs_pcm_bank_offset_at_loop()
+    {
+        // Trigger a decaying SN76489 kick at frame 1 (rings for ~135 ms = ~8 frames on CH6 DAC)
+        // while the loop point sits right at frame 3 (~33 ms into the procedural kick).
+        var frames = Enumerable.Range(0, 14).Select(_ => new List<int>()).ToArray();
+        frames[1].AddRange([0xE6, 0xF1]);
+        frames[3].Add(0xF5);
+        frames[5].Add(0xFA);
+        frames[7].Add(0xFF);
+
+        var source = TestVgm.SnLooping(loopFrame: 3, [.. frames.Select(f => f.ToArray())]);
+        var kit = VgmConverter.Convert(source, SoundChip.MegaDriveYm2612, new ConversionOptions { MegaDriveDrums = MegaDriveDrums.Kit });
+
+        var loopSample = 3 * TestVgm.FrameSamples;
+        Assert.Equal(loopSample, TestVgm.LoopSample(kit.Vgm));
+        Assert.Equal(14 * TestVgm.FrameSamples, TestVgm.TotalSamples(kit.Vgm));
+        Assert.Equal(1, kit.Report["md_drums"]!["kick"]!.GetValue<int>());
+        Assert.Equal(1, kit.Report["dac"]!["samples"]!.GetValue<int>());
+        Assert.Equal(1, kit.Report["dac"]!["hits"]!.GetValue<int>());
+
+        // Because the single procedural kick started at frame 1 and crosses the loop marker at frame 3
+        // (~1470 samples / 4 = 368 bytes into the kick), MdWriter must re-sync the PCM bank pointer
+        // right at the loop point to the exact mid-sample continuation offset, not a second drum entry.
+        var seeks = TestVgm.AllWrites(kit.Vgm).Where(w => w.Command == 0xE0).ToList();
+        Assert.Equal(2, seeks.Count);
+        Assert.Equal(TestVgm.FrameSamples, seeks[0].Sample);
+        Assert.Equal(0, seeks[0].Value);
+        Assert.Equal(loopSample, seeks[1].Sample);
+        Assert.InRange(seeks[1].Value, 360, 375);
+    }
+
+    [Fact]
+    public void Game_boy_noise_percussion_upgrades_to_mega_drive_kit_and_preserves_hat_stereo_panning()
+    {
+        // DMG CH4 noise:
+        // Frame 0: low-rate decaying kick (NR43 = 0x71 -> 1024 Hz, NR42 = 0xF1 envelope down)
+        // Frame 12: high-rate short closed hat (NR43 = 0x21 -> 65.5 kHz) panned left-only (NR51 = 0x80)
+        // Frame 20: mid-rate decaying snare (NR43 = 0x51 -> 4096 Hz, NR42 = 0xE1 envelope down) panned center
+        var frames = Enumerable.Range(0, 32).Select(_ => new List<(int, int)>()).ToArray();
+        frames[0].AddRange([(0xFF26, 0x80), (0xFF24, 0x77), (0xFF25, 0x88), (0xFF21, 0xF1), (0xFF22, 0x71), (0xFF23, 0x80)]);
+        frames[8].Add((0xFF21, 0x00));
+        frames[12].AddRange([(0xFF25, 0x80), (0xFF21, 0xD0), (0xFF22, 0x21), (0xFF23, 0x80)]);
+        frames[14].Add((0xFF21, 0x00));
+        frames[20].AddRange([(0xFF25, 0x88), (0xFF21, 0xE1), (0xFF22, 0x51), (0xFF23, 0x80)]);
+        frames[29].Add((0xFF21, 0x00));
+
+        var source = TestVgm.Dmg([.. frames.Select(f => f.ToArray())]);
+        var kit = VgmConverter.Convert(source, SoundChip.MegaDriveYm2612, new ConversionOptions { MegaDriveDrums = MegaDriveDrums.Kit });
+
+        var drums = kit.Report["md_drums"]!.AsObject();
+        Assert.Equal(1, drums["kick"]!.GetValue<int>());
+        Assert.Equal(1, drums["snare"]!.GetValue<int>());
+        Assert.Equal(1, drums["closed_hat"]!.GetValue<int>());
+        Assert.Equal(0, drums["passthrough_noise"]!.GetValue<int>());
+
+        // Left-only hi-hat panning reaches YM2612 CH4 (port 1, register 0xB4 -> 0x1B4 = 0x80).
+        Assert.Contains(TestVgm.AllWrites(kit.Vgm), w => w.Command == 0x53 && w.Register == 0x1B4 && w.Value == 0x80);
+    }
+
+    [Fact]
+    public void Kit_mode_leaves_mega_drive_melodic_fm_headroom_so_dac_drums_punch_over_the_mix()
+    {
+        var source = DemoSongs.DrumKit();
+        var faithful = VgmConverter.Convert(source, SoundChip.MegaDriveYm2612, new ConversionOptions { MegaDriveDrums = MegaDriveDrums.Faithful });
+        var kit = VgmConverter.Convert(source, SoundChip.MegaDriveYm2612, new ConversionOptions { MegaDriveDrums = MegaDriveDrums.Kit });
+
+        static int MinActiveCarrierTl(byte[] vgm) =>
+            TestVgm.AllWrites(vgm)
+                .Where(w => w.Command == 0x52 && w.Register is 0x4C or 0x4D or 0x4E && w.Value < 127)
+                .Min(w => w.Value);
+
+        var faithfulMinTl = MinActiveCarrierTl(faithful.Vgm);
+        var kitMinTl = MinActiveCarrierTl(kit.Vgm);
+
+        Assert.True(faithfulMinTl <= 4, $"faithful melodic FM should stay near full scale, got TL={faithfulMinTl}");
+        Assert.True(kitMinTl >= 12, $"kit melodic FM must leave YM2612 headroom over 8-bit DAC drums (TL >= 12), got TL={kitMinTl}");
+        Assert.True(kitMinTl <= 24, $"kit melodic FM should stay audible in commercial MD range (TL <= 24), got TL={kitMinTl}");
+    }
+
     private static double WaveformCorrelation(byte[] sourcePcm, double sourceRateHz, double[] decoded, double decodedRateHz)
     {
         var count = Math.Min(sourcePcm.Length, (int)(decoded.Length * sourceRateHz / decodedRateHz));

@@ -23,7 +23,7 @@ internal static class ChipFormats
 
         public ChipWriteResult Write(MusicalTimeline timeline, ConversionOptions options) => NesWriter.Write(timeline, options);
 
-        public RenderedAudio Render(VgmLog log, MusicalTimeline? timeline, double tickHz) =>
+        public RenderedAudio Render(VgmLog log, MusicalTimeline? timeline, double tickHz, bool directTones = false) =>
             TimelineSynth.Render(timeline ?? NesApu.Simulate(log, tickHz));
     }
 
@@ -35,7 +35,7 @@ internal static class ChipFormats
 
         public ChipWriteResult Write(MusicalTimeline timeline, ConversionOptions options) => DmgWriter.Write(timeline, options);
 
-        public RenderedAudio Render(VgmLog log, MusicalTimeline? timeline, double tickHz) => DmgSynth.Render(log, tickHz);
+        public RenderedAudio Render(VgmLog log, MusicalTimeline? timeline, double tickHz, bool directTones = false) => DmgSynth.Render(log, tickHz);
     }
 
     private sealed class SnFormat : IChipFormat
@@ -46,7 +46,7 @@ internal static class ChipFormats
 
         public ChipWriteResult Write(MusicalTimeline timeline, ConversionOptions options) => SnWriter.Write(timeline, options);
 
-        public RenderedAudio Render(VgmLog log, MusicalTimeline? timeline, double tickHz) =>
+        public RenderedAudio Render(VgmLog log, MusicalTimeline? timeline, double tickHz, bool directTones = false) =>
             TimelineSynth.Render(timeline ?? SnPsg.Replay(log, tickHz));
     }
 
@@ -58,6 +58,7 @@ internal static class ChipFormats
 
         public ChipWriteResult Write(MusicalTimeline timeline, ConversionOptions options) => MdWriter.Write(timeline, options);
 
-        public RenderedAudio Render(VgmLog log, MusicalTimeline? timeline, double tickHz) => MdSynth.Render(log, timeline, tickHz);
+        public RenderedAudio Render(VgmLog log, MusicalTimeline? timeline, double tickHz, bool directTones = false) =>
+            MdSynth.Render(log, timeline, tickHz, directTones);
     }
 }

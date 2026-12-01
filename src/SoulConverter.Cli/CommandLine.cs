@@ -21,6 +21,7 @@ public static class CommandLine
                                      [--volume-mode envelope|retrigger] [--no-transpose]
                                      [--dpcm off|safe|balanced|full] [--variants]
                                      [--dpcm-role ADDR=ROLE]... [--dpcm-dump DIR]
+                                     [--md-drums faithful|kit]
                                      [--report DIR] [--wav] [--spectrogram] [--quiet]
                soulconverter demo [-o OUT] [--song four-channel|drum-kit|sampled-bass]
 
@@ -31,6 +32,8 @@ public static class CommandLine
         software fades; use retrigger for exact per-tick volume writes.
         --dpcm / --variants re-synthesise NES DPCM and Mega Drive DAC percussion on gb
         and sms targets; Mega Drive DAC transcodes natively to 1-bit DPCM on nes.
+        --md-drums kit upgrades 8-bit noise and NES DPCM percussion into a Mega Drive
+        YM2612 DAC + FM drum kit while keeping sustained noise and melodic DPCM intact.
         """;
 
     /// <summary>Runs the command; returns 0 on success, 2 when some files of a batch failed, 1 when all did.</summary>
@@ -150,6 +153,7 @@ public static class CommandLine
             TransposeOutOfRange = !arguments.NoTranspose,
             Dpcm = arguments.Dpcm,
             DpcmRoles = arguments.DpcmRoles,
+            MegaDriveDrums = arguments.MegaDriveDrums,
             Analyze = !arguments.Quiet || arguments.Wav || arguments.Spectrogram || arguments.Report is not null,
             SourceName = Path.GetFullPath(source),
         };
@@ -311,6 +315,8 @@ public static class CommandLine
 
         public DpcmStrategy Dpcm { get; private set; } = DpcmStrategy.Off;
 
+        public MegaDriveDrums MegaDriveDrums { get; private set; } = MegaDriveDrums.Faithful;
+
         public bool Variants { get; private set; }
 
         public Dictionary<int, DpcmRole> DpcmRoles { get; } = [];
@@ -380,6 +386,14 @@ public static class CommandLine
                         break;
                     case "--dpcm-dump":
                         parsed.DpcmDump = Value(args, ref index);
+                        break;
+                    case "--md-drums":
+                        parsed.MegaDriveDrums = Value(args, ref index) switch
+                        {
+                            "faithful" => MegaDriveDrums.Faithful,
+                            "kit" => MegaDriveDrums.Kit,
+                            var other => throw new ArgumentException($"--md-drums expects faithful or kit, got '{other}'"),
+                        };
                         break;
                     case "--report":
                         parsed.Report = Value(args, ref index);

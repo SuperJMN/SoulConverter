@@ -300,10 +300,29 @@ public sealed class CommandLineTests : IDisposable
         Assert.Contains("no VGM files found", error.ToString(), StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void Md_drums_option_upgrades_percussion_and_writes_md_drums_report_section()
+    {
+        var source = Source("drums.vgm", DemoSongs.DrumKit());
+
+        Assert.Equal(0, Run("convert", source, "--to", "md", "--md-drums", "kit", "--report", At("reports"), "--quiet"));
+
+        Assert.Equal(
+            VgmConverter.Convert(DemoSongs.DrumKit(), SoundChip.MegaDriveYm2612, new ConversionOptions { MegaDriveDrums = MegaDriveDrums.Kit }).Vgm,
+            File.ReadAllBytes(At("drums.md.vgm")));
+        using var report = JsonDocument.Parse(File.ReadAllText(At("reports", "drums.json")));
+        Assert.Equal("kit", report.RootElement.GetProperty("settings").GetProperty("md_drums").GetString());
+        var mdDrums = report.RootElement.GetProperty("md_drums");
+        Assert.Equal(4, mdDrums.GetProperty("kick").GetInt32());
+        Assert.Equal(4, mdDrums.GetProperty("snare").GetInt32());
+        Assert.Equal(8, mdDrums.GetProperty("closed_hat").GetInt32());
+    }
+
     [Theory]
     [InlineData("--volume-mode", "loud")]
     [InlineData("--to", "snes")]
     [InlineData("--dpcm", "reckless")]
+    [InlineData("--md-drums", "acoustic")]
     [InlineData("--tick-hz", "0")]
     public void An_unknown_option_value_is_refused_with_the_usage(string option, string value)
     {

@@ -1,6 +1,7 @@
 using System.Globalization;
 using SoulConverter.Dmg;
 using SoulConverter.Model;
+using SoulConverter.Spc;
 using SoulConverter.Vgm;
 
 namespace SoulConverter.Sn;
@@ -27,6 +28,7 @@ internal static class SnWriter
     {
         var reduction = PolyphonyReducer.Reduce(source, maxTones: 3);
         var timeline = reduction.Timeline.ToGrid();
+        var lift = SpcLift(reduction);
         var frames = timeline.Frames;
         var preset = Preset.For(options.Dpcm);
         var plan = Allocator.Plan(timeline, timeline.Log.DpcmRom, preset, options.DpcmRoles, SnPercussion.CreateTarget(options.TransposeOutOfRange));
@@ -81,7 +83,7 @@ internal static class SnWriter
                         WriteTonePeriod(writer, lastPeriod, channel, period);
                     }
 
-                    WriteAttenuation(writer, lastAttenuation, channel, tone.Audible ? tone.Volume : 0);
+                    WriteAttenuation(writer, lastAttenuation, channel, tone.Audible ? tone.Volume : 0, lift);
                 }
                 else if (activePlan is not null && activePlan.ReleasedAt(index).Contains(host))
                 {
@@ -114,7 +116,7 @@ internal static class SnWriter
                     noiseControl = control;
                 }
 
-                WriteAttenuation(writer, lastAttenuation, 3, audible ? noise.Volume : 0);
+                WriteAttenuation(writer, lastAttenuation, 3, audible ? noise.Volume : 0, lift);
             }
             else if (activePlan is not null && activePlan.ReleasedAt(index).Contains(Host.Ch4))
             {
@@ -145,6 +147,7 @@ internal static class SnWriter
             RegisterWrites = writer.RegisterWrites,
         };
         result.Output["ticks"] = frames.Count;
+        if (lift > 0) result.Output["spc_gain_db"] = 2 * lift;
         result.Output["loop_tick"] = timeline.LoopFrame;
         if (plan.Stats.Hits != 0 || timeline.Log.DpcmRom.Count != 0)
         {
@@ -162,6 +165,24 @@ internal static class SnWriter
 
         AddLosses(result, timeline, plan, transposed);
         return result;
+    }
+
+    private static int SpcLift(PolyphonyReduction reduction)
+    {
+        var lift = Math.Min(SpcLevels.MaxSteps, Attenuation(SpcLevels.Peak(reduction)));
+        if (lift == 0) return 0;
+
+        // Four full-scale channels can clip together in libvgm. Leave one channel
+        // of headroom in the summed mix, counting the actual 2 dB steps.
+        static double Level(int volume) => SnPsg.Amplitude(Attenuation(volume));
+        foreach (var frame in reduction.Timeline.Frames)
+        {
+            if (!frame.Noise.Playing) continue;
+            var sum = Level(frame.Tone1.Volume) + Level(frame.Tone2.Volume)
+                + Level(frame.Tone3.Volume) + Level(frame.Noise.Volume);
+            while (lift > 0 && sum > 3 * SnPsg.Amplitude(lift)) lift--;
+        }
+        return lift;
     }
 
     /// <summary>A linear volume 0-15 as a PSG attenuation in 2 dB steps; 0 is silent (15).</summary>
@@ -186,9 +207,9 @@ internal static class SnWriter
         }
     }
 
-    private static void WriteAttenuation(VgmWriter writer, int?[] last, int channel, int volume)
+    private static void WriteAttenuation(VgmWriter writer, int?[] last, int channel, int volume, int lift = 0)
     {
-        var attenuation = Attenuation(volume);
+        var attenuation = volume > 0 ? Math.Max(0, Attenuation(volume) - lift) : Silent;
         if (last[channel] != attenuation)
         {
             writer.Write(0, 0x90 | (channel << 5) | attenuation);

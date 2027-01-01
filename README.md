@@ -97,8 +97,8 @@ La ROM de RetroSharp incorpora esos datos durante la compilación.
 
 La duración se toma de xid6 o de ID666 (texto o binario), incluyendo el
 fundido final. Si hay un bucle en xid6 se conserva una pasada completa.
-Cuando faltan las etiquetas de tiempo se usan 180 segundos. Sin bucle
-declarado ni fundido, se buscan tres repeticiones idénticas al final, de
+Cuando faltan las etiquetas de tiempo se usan 180 segundos. Sin bucle,
+final explícito en xid6 ni fundido, se buscan tres repeticiones idénticas al final, de
 al menos medio segundo y con ataques. Esta heurística puede confundir un
 compás repetido con un bucle. Para fijar una duración y omitir los bucles
 y fundidos automáticos, usa `--duration 12.5` o

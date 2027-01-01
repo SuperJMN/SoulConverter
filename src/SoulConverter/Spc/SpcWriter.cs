@@ -13,7 +13,7 @@ internal sealed class SpcWriter
     private readonly int[] owners = new int[8];
     private readonly List<byte> changes = [];
     private int cursor = Sequence, writes, active, keyOn, elapsed;
-    private bool reduced, clipped;
+    private bool reduced, clipped, audible;
     private int peakVolume;
 
     private SpcWriter()
@@ -40,7 +40,6 @@ internal sealed class SpcWriter
         UInt128 wave = 0;
         var repeat = 0;
         int? intro = null;
-        var audible = false;
         var end = Math.Max(1, (int)Math.Round(grid.TotalSamples * (double)TimerHz / VgmLog.SampleRate));
         var limit = Math.Min(600 * TimerHz, (int)(120000 * TimerHz / grid.TickHz));
         var trimmed = end > limit;
@@ -112,10 +111,9 @@ internal sealed class SpcWriter
             if (frame.Dmc is { Sample: { } source } dmc && (dmc.Started || dmc.Playing)
                 && bank.Pcm(grid, source, dmc.Looping, sampleReserve) is { } hit)
             {
-                Voice(7, hit.Index, hit.Rate, 1, true, true, dmc.Started && !dmc.Looping);
+                Voice(7, hit.Index, hit.Rate, 1, dmc.PanLeft, dmc.PanRight, dmc.Started && !dmc.Looping);
             }
             keyOn |= active & ~previous;
-            audible |= active != 0;
             Set(0x5c, active ^ 255);
             if (keyOn != 0) changes.AddRange([0x4c, (byte)keyOn]);
             if (changes.Count == 0 && !loop) continue;
@@ -180,6 +178,8 @@ internal sealed class SpcWriter
         var pitch = (int)Math.Round(rate * 4096 / 32000);
         clipped |= pitch > 16383;
         pitch = Math.Clamp(pitch, 1, 16383);
+        // A muted DAC can be routed back to either side mid-sample.
+        audible |= left || right;
         active |= 1 << slot;
         if (trigger || cache[offset + 4] != sample) keyOn |= 1 << slot;
         Set(offset, left ? volume : 0);

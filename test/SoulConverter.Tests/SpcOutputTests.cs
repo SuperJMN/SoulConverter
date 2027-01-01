@@ -102,6 +102,35 @@ public sealed class SpcOutputTests
     }
 
     [Fact]
+    public void An_explicit_xid6_end_keeps_repeated_effects_finite_on_round_trip()
+    {
+        int[][] burst = [[0x8e, 15, 0x90], .. Enumerable.Repeat(Array.Empty<int>(), 14),
+            [0x9f], .. Enumerable.Repeat(Array.Empty<int>(), 14)];
+        var source = TestVgm.Sn([.. burst, .. burst, .. burst]);
+        var snapshot = VgmConverter.Convert(source, SoundChip.SnesDsp);
+
+        var restored = VgmConverter.Convert(snapshot.OutputBytes, SoundChip.Sn76489);
+
+        Assert.Null(TestVgm.LoopSample(restored.OutputBytes));
+        Assert.Equal(TestVgm.TotalSamples(source), TestVgm.TotalSamples(restored.OutputBytes));
+    }
+
+    [Fact]
+    public void A_left_only_DAC_hit_stays_on_the_left_in_the_SPC()
+    {
+        var kick = TestVgm.SyntheticKickPcm(8820, 600);
+        List<byte> commands = [.. TestVgm.Ym(0, 0x2b, 128), .. TestVgm.Ym(1, 0xb6, 0x80)];
+        TestVgm.AppendMdDacPlay(commands, 0, kick.Length, 5);
+        var source = TestVgm.MdLooping(null, true, kick, commands.ToArray(), []);
+        var player = new SpcProbe(VgmConverter.Convert(source, SoundChip.SnesDsp).OutputBytes);
+
+        player.PlayTo(0.01);
+
+        Assert.True(player[0x70] > 0);
+        Assert.Equal(0, player[0x71]);
+    }
+
+    [Fact]
     public void Mega_Drive_DAC_keeps_its_sample_rate_and_waveform()
     {
         var kick = TestVgm.SyntheticKickPcm(8820, 600);

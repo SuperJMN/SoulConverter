@@ -114,7 +114,9 @@ internal readonly record struct SampleVoice(
     bool Started = false,
     double ElapsedSeconds = 0.0,
     bool Looping = false,
-    int DirectLevel = 0);
+    int DirectLevel = 0,
+    bool PanLeft = true,
+    bool PanRight = true);
 
 /// <summary>
 /// The musical state from one VGM sample position until the next frame: three tone voices (the

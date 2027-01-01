@@ -46,6 +46,19 @@ public sealed class CommandLineTests : IDisposable
     }
 
     [Fact]
+    public void A_separate_output_directory_does_not_hide_collisions_between_SPC_batch_results()
+    {
+        var snapshot = SpcTests.Snapshot();
+        Source("tone.spc", snapshot);
+        Source("tone.vgm", TestVgm.Sn([0x8e, 15, 0x90], []));
+
+        Assert.Equal(2, Run("convert", directory, "--to", "spc", "-o", At("out"), "--quiet"));
+
+        Assert.Equal(snapshot, File.ReadAllBytes(At("out", "tone.spc")));
+        Assert.Contains("tone.spc", error.ToString());
+    }
+
+    [Fact]
     public void Demo_writes_a_log_that_converts_straight_away()
     {
         var demo = At("made", "demo.vgm");

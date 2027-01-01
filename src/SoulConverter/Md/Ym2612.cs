@@ -212,7 +212,9 @@ internal sealed class Ym2612
                     Playing: true,
                     Sample: activeBurst.Ref,
                     Started: dacStarted,
-                    ElapsedSeconds: Math.Max(0.0, (targetSample - activeBurst.StartSample) / (double)VgmLog.SampleRate))
+                    ElapsedSeconds: Math.Max(0.0, (targetSample - activeBurst.StartSample) / (double)VgmLog.SampleRate),
+                    PanLeft: chip.channels[5].PanLeft,
+                    PanRight: chip.channels[5].PanRight)
                 : default;
 
             frames.Add(chip.Snapshot(index, targetSample, dmcVoice));

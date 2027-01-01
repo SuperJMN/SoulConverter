@@ -117,12 +117,15 @@ public static class CommandLine
             Directory.CreateDirectory(arguments.Report);
         }
 
+        // Several source extensions can map to the same .spc, even in a fresh output directory.
+        var spcOutputs = batch && arguments.To == SoundChip.SnesDsp
+            ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) : null;
         var failures = 0;
         foreach (var source in sources)
         {
             try
             {
-                ConvertOne(source, arguments, batch, output);
+                ConvertOne(source, arguments, batch, output, spcOutputs);
             }
             // One log that fails must not stop the rest of a batch.
             catch (Exception exception) when (exception is not OutOfMemoryException)
@@ -135,7 +138,7 @@ public static class CommandLine
         return failures == sources.Count ? 1 : failures != 0 ? 2 : 0;
     }
 
-    private static void ConvertOne(string source, ConvertArguments arguments, bool batch, TextWriter output)
+    private static void ConvertOne(string source, ConvertArguments arguments, bool batch, TextWriter output, HashSet<string>? spcOutputs)
     {
         var bytes = File.ReadAllBytes(source);
         var sourceChip = VgmConverter.DetectChip(bytes, source);
@@ -148,6 +151,8 @@ public static class CommandLine
             _ => throw new ArgumentException("a Mega Drive log has multiple possible targets; say which with --to nes, --to gb or --to sms"),
         };
         var destination = OutputPath(source, arguments.Out, batch, target);
+        if (spcOutputs?.Contains(destination) == true)
+            throw new ArgumentException($"Another input already produced {destination}. Rename one of the inputs.");
         if (target == SoundChip.SnesDsp && !destination.EndsWith(".spc", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("SNES output requires a .spc file");
         if (batch && target == SoundChip.SnesDsp && File.Exists(destination)
@@ -179,6 +184,7 @@ public static class CommandLine
             ? [.. Enum.GetValues<DpcmStrategy>().Select(strategy => VgmConverter.Convert(bytes, target, options with { Dpcm = strategy }))]
             : new List<ConversionResult> { VgmConverter.Convert(bytes, target, options) };
 
+        spcOutputs?.Add(destination);
         foreach (var result in results)
         {
             var path = variants ? VariantPath(destination, target, result.Dpcm) : destination;

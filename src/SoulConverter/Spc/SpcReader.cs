@@ -24,7 +24,7 @@ internal static class SpcReader
     {
         reference = null;
         var rate = options.TickHz;
-        var (length, loop, fade, text) = Timing(data, name, options.DurationSeconds);
+        var (length, loop, fade, text, inferLoop) = Timing(data, name, options.DurationSeconds);
         var count = (int)Math.Ceiling(length * rate / Units);
         if (count > 120000) throw new VgmFormatException($"{name}: SPC playback exceeds 120000 ticks");
         var ram = data[0x100..0x10100];
@@ -42,8 +42,7 @@ internal static class SpcReader
         cpu.RunUntil(endClock);
         dsp.Finish(endClock);
         int? loopFrame = loop is { } start ? Math.Min(count - 1, (int)Math.Round(start * rate / Units)) : null;
-        var inferLoop = target != SoundChip.SnesDsp && loop == null && options.DurationSeconds == null && fade == 0;
-        if (inferLoop && FindLoop(snapshots, rate) is { } detected)
+        if (target != SoundChip.SnesDsp && inferLoop && FindLoop(snapshots, rate) is { } detected)
         {
             loopFrame = detected.Start;
             length = (int)Math.Round(detected.End * Units / rate);
@@ -125,7 +124,7 @@ internal static class SpcReader
         return null;
     }
 
-    private static (int Length, int? Loop, int Fade, bool Text) Timing(ReadOnlySpan<byte> data, string name, double? duration)
+    private static (int Length, int? Loop, int Fade, bool Text, bool InferLoop) Timing(ReadOnlySpan<byte> data, string name, double? duration)
     {
         int intro = 0, repeat = 0, end = 0, fade = 0;
         if (data.Length >= 0x10204 && data.Slice(0x10200, 4).SequenceEqual("xid6"u8))
@@ -188,6 +187,8 @@ internal static class SpcReader
         }
         if (intro < 0 || repeat < 0 || fade < 0 || length is < 1 or > 600 * Units)
             throw new VgmFormatException($"{name}: invalid SPC duration (maximum 10 minutes)");
-        return ((int)length, repeat > 0 ? intro : null, fade, text);
+        // An xid6 ending marks a finite track even when its last bars repeat.
+        var inferLoop = duration == null && repeat == 0 && end == 0 && fade == 0;
+        return ((int)length, repeat > 0 ? intro : null, fade, text, inferLoop);
     }
 }

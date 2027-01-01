@@ -45,6 +45,26 @@ public sealed class SpcTests
         return data;
     }
 
+    [Fact]
+    public void Three_tones_and_noise_leave_room_for_their_combined_peak_on_psg()
+    {
+        var data = TwoLevels(26, 26);
+        var dsp = data.AsSpan(0x10100);
+        dsp[0x10] = dsp[0x11] = dsp[0x20] = dsp[0x21] = 26;
+        dsp[0x17] = dsp[0x27] = 127;
+        dsp[0x13] = 1;
+        dsp[0x23] = 3;
+        dsp[0x3d] = 4;
+        dsp[0x6c] = 0x18;
+        data[0x304] = 0x86;
+
+        var result = VgmConverter.Convert(data, SoundChip.Sn76489);
+        var frames = ScoreDecoder.Decode(result.Target, result.Vgm);
+
+        Assert.Equal(frames[8][0], frames[25][0]);
+        Assert.All(frames[25], voice => Assert.InRange(voice.Volume, 9, 10));
+    }
+
     [Theory]
     [InlineData(SoundChip.Sn76489, VolumeMode.Envelope)]
     [InlineData(SoundChip.GameBoyDmg, VolumeMode.Envelope)]

@@ -59,8 +59,10 @@ sintetizar caja, bombo y platos en FM. El PSG queda libre para efectos.
 En Game Boy, Master System y Game Gear, si coinciden dos o más tonos del
 SPC, el conversor mide el pico de los canales que conserva, incluido el
 ruido. Aprovecha el margen disponible con una sola ganancia para toda la
-pieza, hasta 8 dB. En el PSG se aplica en pasos de 2 dB y en Game Boy
-antes de ajustar las envolventes. El informe indica la ganancia aplicada
+pieza, hasta 8 dB. En el PSG se aplica en pasos de 2 dB. Si coinciden tres
+tonos y ruido, la ganancia se limita también por la suma de sus amplitudes
+para dejar margen en la mezcla. En Game Boy se aplica antes de ajustar
+las envolventes. El informe indica la ganancia aplicada
 en `output.spc_gain_db` cuando es positiva. El nivel de salida también
 depende del mezclador del reproductor o emulador.
 

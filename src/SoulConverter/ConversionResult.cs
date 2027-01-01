@@ -22,10 +22,10 @@ public static class WarningCodes
     /// <summary>DPCM samples (or direct DAC output) were dropped.</summary>
     public const string DpcmDropped = "dpcm-dropped";
 
-    /// <summary>Some DPCM hits found no Game Boy channel free enough to carry them.</summary>
+    /// <summary>Some sample hits could not be placed on Game Boy or SN76489 channels.</summary>
     public const string DpcmHitsDropped = "dpcm-hits-dropped";
 
-    /// <summary>A DPCM sample was classified with low confidence.</summary>
+    /// <summary>A sample was classified with low confidence.</summary>
     public const string DpcmLowConfidence = "dpcm-low-confidence";
 
     /// <summary>The source streams PCM through the DAC, which cannot be re-synthesised.</summary>
@@ -113,10 +113,10 @@ public sealed class ConversionResult
     /// <summary>A human-readable rendering of <see cref="Report"/>.</summary>
     public string Summary { get; }
 
-    /// <summary>The source log rendered to mono 44100 Hz samples, when <see cref="ConversionOptions.Analyze"/> is on.</summary>
+    /// <summary>The source log rendered as mono 44,100 Hz samples for cross-chip conversions with <see cref="ConversionOptions.Analyze"/> enabled, otherwise null.</summary>
     public double[]? SourceAudio { get; }
 
-    /// <summary>The converted log rendered to mono 44100 Hz samples, when <see cref="ConversionOptions.Analyze"/> is on.</summary>
+    /// <summary>The converted log rendered as mono 44,100 Hz samples for cross-chip conversions with <see cref="ConversionOptions.Analyze"/> enabled, otherwise null.</summary>
     public double[]? TargetAudio { get; }
 
     /// <summary>The DPCM strategy this result was converted with.</summary>

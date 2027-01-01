@@ -19,11 +19,12 @@ public static class VgmConverter
 
     /// <summary>
     /// Converts <paramref name="source"/>, an SPC snapshot or a VGM/VGZ log of one of the supported chips
-    /// (found from its header), into a file for <paramref name="target"/>. A source that already
-    /// drives <paramref name="target"/> is returned as it is.
+    /// (found from its header), into a standalone SPC snapshot for <see cref="SoundChip.SnesDsp"/>
+    /// or an uncompressed VGM for any other <paramref name="target"/>.
+    /// Same-chip conversion preserves the decompressed bytes and skips audio analysis.
     /// </summary>
     /// <exception cref="VgmFormatException">The source is not a readable VGM log or SPC snapshot.</exception>
-    /// <exception cref="UnsupportedChipException">The source drives a chip that is not supported.</exception>
+    /// <exception cref="UnsupportedChipException">The source or target uses an unsupported chip.</exception>
     public static ConversionResult Convert(ReadOnlyMemory<byte> source, SoundChip target, ConversionOptions? options = null)
     {
         options ??= ConversionOptions.Default;
@@ -41,7 +42,8 @@ public static class VgmConverter
         MusicalTimeline timeline;
         if (SpcReader.Recognize(data, name))
         {
-            timeline = SpcReader.Read(data, name, options, target, out reference);
+            var readOptions = target == SoundChip.SnesDsp ? options with { Analyze = false } : options;
+            timeline = SpcReader.Read(data, name, readOptions, target, out reference);
         }
         else
         {
@@ -153,9 +155,8 @@ public static class VgmConverter
     }
 
     /// <summary>
-    /// The distinct DPCM or YM2612 DAC samples a NES 2A03 or Mega Drive log plays, decoded, with
-    /// the role each would be played as on a target without a sample channel, to judge the
-    /// classification by ear.
+    /// Decodes distinct NES DPCM or Mega Drive DAC samples and classifies their musical roles.
+    /// Returns an empty list for other supported sources.
     /// </summary>
     public static IReadOnlyList<DpcmSample> AnalyzeDpcm(ReadOnlyMemory<byte> source, ConversionOptions? options = null)
     {
@@ -318,12 +319,12 @@ public static class VgmConverter
     }
 }
 
-/// <summary>One distinct DPCM sample of a NES 2A03 log, decoded.</summary>
-/// <param name="Address">Where the sample lives in the DMC's address space ($C000-$FFFF).</param>
+/// <summary>One decoded NES DPCM or Mega Drive DAC sample at a particular playback rate.</summary>
+/// <param name="Address">NES DMC address, Mega Drive PCM bank offset or synthetic ID for direct DAC writes.</param>
 /// <param name="Length">Its length in bytes.</param>
-/// <param name="RateIndex">The DMC rate it is played at (0-15); the same bytes played slower are a different sound.</param>
-/// <param name="RateHz">That rate in output bits per second, the sample rate of <paramref name="Waveform"/>.</param>
-/// <param name="Role">What it is played as on a Game Boy.</param>
+/// <param name="RateIndex">NES DMC rate index (0–15) or the rounded Mega Drive sample rate in Hz.</param>
+/// <param name="RateHz">Sample rate of <paramref name="Waveform"/> in Hz.</param>
+/// <param name="Role">Musical role assigned by the classifier or a manual override.</param>
 /// <param name="Confidence">How sure the classifier is, 0-1; 1 for a role forced by hand.</param>
 /// <param name="Waveform">The decoded samples, in -1..1.</param>
 public sealed record DpcmSample(int Address, int Length, int RateIndex, double RateHz, DpcmRole Role, double Confidence, IReadOnlyList<double> Waveform);

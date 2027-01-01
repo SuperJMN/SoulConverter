@@ -1,9 +1,8 @@
 namespace SoulConverter;
 
 /// <summary>
-/// What a DPCM sample is musically, which decides how the Game Boy plays it. <see cref="Artifact"/>
-/// is not an instrument: it marks samples with no musical intent, such as the DAC-levelling blip
-/// many drivers emit at startup, which are dropped instead of re-synthesised.
+/// The musical role of an NES DPCM or Mega Drive DAC sample. <see cref="Artifact"/>
+/// marks non-musical triggers such as a startup DAC adjustment for exclusion from resynthesis.
 /// </summary>
 public enum DpcmRole
 {

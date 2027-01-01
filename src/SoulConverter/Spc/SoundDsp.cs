@@ -1,8 +1,8 @@
 namespace SoulConverter.Spc;
 
-// Track the state useful to a chip writer. Echo, Gaussian interpolation and
-// pitch modulation affect the mix but do not create independent notes.
-internal sealed class SoundDsp
+// Advance to the clock of each register access. Pitch modulation needs
+// the previous voice's actual sample output at 32 kHz.
+internal sealed partial class SoundDsp
 {
     private static ReadOnlySpan<int> Periods =>
     [
@@ -15,9 +15,10 @@ internal sealed class SoundDsp
     private sealed class Voice
     {
         public Instrument? Sample;
-        public int Last, Envelope, Remainder;
+        public int Envelope, Remainder;
         public Phase Phase;
-        public long Position;
+        public long Position, PitchSum;
+        public int PitchCount;
         public bool Trigger;
     }
 
@@ -27,15 +28,17 @@ internal sealed class SoundDsp
     private readonly byte[] ram;
     public int Writes { get; private set; }
 
-    public SoundDsp(byte[] ram, byte[] registers)
+    public SoundDsp(byte[] ram, byte[] registers, float[]? audio)
     {
         this.ram = ram;
+        this.audio = audio;
+        if (audio != null) echo = new Echo(ram, registers);
         this.registers = registers;
         for (var i = 0; i < 8; i++)
         {
             var envelope = registers[i * 16 + 8] & 127;
             if (envelope == 0 && (registers[0x4c] & 1 << i) == 0) continue;
-            Start(i, 0);
+            Start(i);
             if (envelope == 0) continue;
             voices[i].Envelope = envelope << 4;
             voices[i].Phase = Phase.Sustain;
@@ -45,7 +48,7 @@ internal sealed class SoundDsp
     private int Word(int address) => ram[address & 65535] | ram[(address + 1) & 65535] << 8;
     private int Pitch(int offset) => registers[offset + 2] | (registers[offset + 3] & 63) << 8;
 
-    private void Start(int i, int time)
+    private void Start(int i)
     {
         var entry = (registers[0x5d] << 8) + registers[i * 16 + 4] * 4;
         var key = (Start: Word(entry), Loop: Word(entry + 2));
@@ -53,24 +56,23 @@ internal sealed class SoundDsp
         {
             if (instruments.Count >= 1024) throw new VgmFormatException("SPC changes sample addresses too often");
             instruments.Add(key, instrument = Instrument.Decode(ram, key.Start, key.Loop));
+            decodedSamples += instrument.Length;
+            if (decodedSamples > 8 * 1024 * 1024) throw new VgmFormatException("SPC sample cache exceeds 32 MiB");
         }
-        voices[i] = new Voice { Sample = instrument, Last = time, Trigger = true };
+        voices[i] = new Voice { Sample = instrument, Trigger = true };
         registers[0x7c] &= (byte)~(1 << i);
     }
 
     public int Read(int reg, int clock)
     {
-        if ((reg & 15) == 8) Advance(reg >> 4, clock / 32);
-        if (reg == 0x7c)
-            for (var i = 0; i < 8; i++) Advance(i, clock / 32);
+        Sync(clock / 32);
         return registers[reg];
     }
 
     public void Write(int reg, byte value, int clock)
     {
         Writes++;
-        var time = clock / 32;
-        if ((reg & 15) < 10) Advance(reg >> 4, time);
+        Sync(clock / 32);
         registers[reg] = reg == 0x7c ? (byte)0 : value;
         if (reg is not (0x4c or 0x5c or 0x6c)) return;
         for (var i = 0; i < 8; i++)
@@ -81,36 +83,32 @@ internal sealed class SoundDsp
                 continue;
             }
             if ((value & 1 << i) == 0) continue;
-            if (reg == 0x4c) Start(i, time);
-            else
-            {
-                Advance(i, time);
-                voices[i].Phase = Phase.Release;
-            }
+            if (reg == 0x4c) Start(i);
+            else voices[i].Phase = Phase.Release;
         }
     }
 
-    private void Advance(int i, int time)
+    private void Advance(int i, Instrument sample, int pitch)
     {
         var v = voices[i];
         var offset = i * 16;
-        var delta = time - v.Last;
-        if (v.Sample is not { } sample || delta <= 0) return;
-        v.Last = time;
-        v.Position += (long)delta * Pitch(offset);
+        v.Position += pitch;
+        v.PitchSum += pitch;
+        v.PitchCount++;
         if (v.Position >= (long)sample.Length * 4096)
         {
             registers[0x7c] |= (byte)(1 << i);
             if (!sample.Loops) v.Sample = null;
+            else v.Position = sample.LoopStart * 4096L + (v.Position - sample.Length * 4096L) % (sample.LoopLength * 4096L);
         }
         var attack = registers[offset + 5];
         var sustain = registers[offset + 6];
         var gain = registers[offset + 7];
-        if (v.Phase == Phase.Release) v.Envelope = Math.Max(0, v.Envelope - delta * 8);
+        if (v.Phase == Phase.Release) v.Envelope = Math.Max(0, v.Envelope - 8);
         else if (attack < 128 && gain < 128) v.Envelope = gain * 16;
         else
         {
-            v.Remainder += delta;
+            v.Remainder++;
             while (true)
             {
                 var rate = attack < 128 ? gain & 31 : v.Phase switch
@@ -136,15 +134,20 @@ internal sealed class SoundDsp
         registers[offset + 8] = (byte)(v.Sample == null ? 0 : v.Envelope >> 4);
     }
 
+    public void Finish(int clock) => Sync(clock / 32);
+
     public SpcVoice[] Frame(int clock)
     {
+        Sync(clock / 32);
         var snapshot = new SpcVoice[8];
         for (var i = 0; i < voices.Length; i++)
         {
-            Advance(i, clock / 32);
             var v = voices[i];
             if (v.Sample is not { } instrument || (registers[0x6c] & 192) != 0) continue;
             var offset = i * 16;
+            var pitch = v.PitchCount > 0 && (registers[0x2d] & 1 << i) != 0
+                ? (int)Math.Round((double)v.PitchSum / v.PitchCount) : Pitch(offset);
+            v.PitchSum = v.PitchCount = 0;
             var left = Math.Abs((sbyte)registers[offset] * (sbyte)registers[0x0c]);
             var right = Math.Abs((sbyte)registers[offset + 1] * (sbyte)registers[0x1c]);
             var non = (registers[0x3d] & 1 << i) != 0;
@@ -154,7 +157,7 @@ internal sealed class SoundDsp
             var trigger = v.Trigger;
             v.Trigger = false;
             var period = Periods[registers[0x6c] & 31];
-            snapshot[i] = new SpcVoice(instrument, Pitch(offset), volume, trigger, left * 4 >= right,
+            snapshot[i] = new SpcVoice(instrument, pitch, volume, trigger, left * 4 >= right,
                 right * 4 >= left, v.Phase == Phase.Release, non ? 32000.0 / Math.Max(1, period) : 0);
         }
         return snapshot;

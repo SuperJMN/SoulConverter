@@ -16,6 +16,48 @@ public sealed class CommandLineTests : IDisposable
 
     public void Dispose() => Directory.Delete(directory, recursive: true);
 
+    [Theory]
+    [InlineData("spc")]
+    [InlineData("snes")]
+    public void A_snapshot_and_analysis_sidecars_can_be_written_and_read_back(string target)
+    {
+        var source = Source("tone.vgz", Gzip(TestVgm.Sn([0x8e, 15, 0x90], [], [], [], [], [])));
+
+        Assert.Equal(0, Run("convert", source, "--to", target, "--report", directory, "--wav", "--spectrogram", "--quiet"));
+
+        Assert.Equal(SoundChip.SnesDsp, VgmConverter.DetectChip(File.ReadAllBytes(At("tone.spc"))));
+        Assert.True(File.Exists(At("tone.spc.wav")));
+        Assert.True(File.Exists(At("tone.compare.png")));
+        Assert.Contains("brr_bytes", File.ReadAllText(At("tone.json")));
+        Assert.Equal(0, Run("convert", At("tone.spc"), "--to", "gb", "--duration", "0.25", "--quiet"));
+        Assert.Equal(11025, TestVgm.TotalSamples(File.ReadAllBytes(At("tone.gb.vgm"))));
+    }
+
+    [Fact]
+    public void A_batch_does_not_replace_an_SPC_input_with_a_same_named_VGM_conversion()
+    {
+        var snapshot = SpcTests.Snapshot();
+        var path = Source("tone.spc", snapshot);
+        Source("tone.vgm", TestVgm.Sn([0x8e, 15, 0x90], []));
+
+        Assert.Equal(2, Run("convert", directory, "--to", "spc", "--quiet"));
+
+        Assert.Equal(snapshot, File.ReadAllBytes(path));
+    }
+
+    [Fact]
+    public void A_separate_output_directory_does_not_hide_collisions_between_SPC_batch_results()
+    {
+        var snapshot = SpcTests.Snapshot();
+        Source("tone.spc", snapshot);
+        Source("tone.vgm", TestVgm.Sn([0x8e, 15, 0x90], []));
+
+        Assert.Equal(2, Run("convert", directory, "--to", "spc", "-o", At("out"), "--quiet"));
+
+        Assert.Equal(snapshot, File.ReadAllBytes(At("out", "tone.spc")));
+        Assert.Contains("tone.spc", error.ToString());
+    }
+
     [Fact]
     public void Demo_writes_a_log_that_converts_straight_away()
     {
@@ -335,10 +377,12 @@ public sealed class CommandLineTests : IDisposable
 
     [Theory]
     [InlineData("--volume-mode", "loud")]
-    [InlineData("--to", "snes")]
+    [InlineData("--to", "unknown")]
     [InlineData("--dpcm", "reckless")]
     [InlineData("--md-drums", "acoustic")]
     [InlineData("--tick-hz", "0")]
+    [InlineData("--duration", "0")]
+    [InlineData("--duration", "NaN")]
     public void An_unknown_option_value_is_refused_with_the_usage(string option, string value)
     {
         var source = Source("tune.vgm", DemoSongs.FourChannel());

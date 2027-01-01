@@ -52,6 +52,9 @@ public sealed record ConversionOptions
     /// </summary>
     public MegaDriveDrums MegaDriveDrums { get; init; } = MegaDriveDrums.Faithful;
 
+    /// <summary>Override SPC input playback time in seconds, bypassing tagged fades and loop detection. Range (0, 600].</summary>
+    public double? DurationSeconds { get; init; }
+
     /// <summary>Use the YM2612 DAC for sampled SPC percussion. Disable for FM-only players.</summary>
     public bool SpcUseDac { get; init; } = true;
 

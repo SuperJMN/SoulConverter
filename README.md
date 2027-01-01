@@ -1,9 +1,9 @@
 # SoulConverter
 
 Convert music and sound effects between the NES, Game Boy, Master System,
-Game Gear and Mega Drive. SoulConverter is a .NET 10 library and command-line
-tool. It reads VGM register logs and their gzip-compressed form, VGZ, and
-writes a new log for the target hardware.
+Game Gear, Mega Drive and Super NES. SoulConverter is a .NET 10 library and
+command-line tool. It reads and writes VGM register logs, gzip-compressed
+VGZ logs and standalone Super NES SPC snapshots.
 
 | System | Sound hardware | `--to` | C# `SoundChip` member |
 |---|---|---|---|
@@ -11,10 +11,10 @@ writes a new log for the target hardware.
 | Game Boy | DMG | `gb` | `GameBoyDmg` |
 | Master System / Game Gear | SN76489 | `sms` or `gg` | `Sn76489` |
 | Mega Drive / Genesis | YM2612 with optional SN76489 input | `md`, `genesis` or `ym2612` | `MegaDriveYm2612` |
+| Super NES | SPC700 and S-DSP | `snes` or `spc` | `SnesDsp` |
 
-All four VGM formats convert to each other. SoulConverter also reads
-[Super NES SPC snapshots](#super-nes-input) and converts them to any
-of the four targets. SPC is an input format only.
+All four VGM formats convert to each other. Each also supports conversion
+to [Super NES SPC](#super-nes-output) and back from [SPC](#super-nes-input).
 
 [Command line](#command-line) · [C# API](#library) ·
 [Channel mapping](#how-conversion-works) ·
@@ -68,8 +68,8 @@ suffix to the input stem. For example, `song.nes.vgz --to sms` produces
 single input, supply a file name or an existing directory. For a batch,
 `-o` names the output directory. Directory scans include `.vgm`, `.vgz` and `.spc` files in the top level only.
 
-Choose `.vgz` for gzip compression or `.vgm` for plain bytes when using
-`convert`. The `demo` command always writes plain VGM. Its default file is
+Use `.spc` for Super NES output. For the other targets, choose `.vgz` for
+gzip compression or `.vgm` for plain bytes. The `demo` command always writes plain VGM. Its default file is
 `demo.vgm` and `--song` accepts `four-channel` (default), `drum-kit` and
 `sampled-bass`.
 
@@ -77,6 +77,7 @@ Choose `.vgz` for gzip compression or `.vgm` for plain bytes when using
 |---|---|
 | `-o PATH`, `--out PATH` | Set the output file or directory. |
 | `--to TARGET` | Choose a target from the table above. The default, `auto`, only handles NES and Game Boy input. |
+| `--duration N` | Override SPC input duration in seconds (greater than 0 and at most 600). Bypasses automatic loops and fades. |
 | `--tick-hz N` | Set the conversion grid to 1–1,000 Hz. By default a VGM header rate of 25–240 Hz is used, otherwise 60 Hz. Try 240 Hz for fast arpeggios. Finer grids can increase file size. |
 | `--volume-mode envelope` | Fit the Game Boy's 64 Hz hardware envelopes to each note's volume curve. This is the default. |
 | `--volume-mode retrigger` | Follow changes in Game Boy volume by retriggering the channel. This can interrupt the waveform during fades. |
@@ -132,17 +133,17 @@ The caller owns file access and logging.
 | `VgmConverter.Convert(bytes, target, options)` | Accepts `ReadOnlyMemory<byte>` or a `Stream` read to the end. Omit `options` to use the defaults. |
 | `VgmConverter.DetectChip(bytes)` | Identify the source from its header. |
 | `VgmConverter.AnalyzeDpcm(bytes, options)` | Decode NES DPCM or Mega Drive DAC samples. Each result includes the waveform, rate, address, role and confidence. |
-| `ConversionResult.Vgm` | Uncompressed VGM bytes. Compress them yourself if writing a VGZ. |
+| `ConversionResult.OutputBytes` or `.Vgm` | Standalone SPC bytes for Super NES and uncompressed VGM bytes for other targets. Compress VGM bytes yourself if writing a VGZ. |
 | `Source`, `Target`, `Dpcm` | Identify the two chips and the sample strategy. |
 | `Warnings`, `IsSilent` | Inspect stable identifiers from `WarningCodes` and check whether any channel plays. |
 | `Report`, `Summary` | Get a JSON object and its human-readable summary. |
 | `SourceAudio`, `TargetAudio` | Mono 44,100 Hz samples for cross-chip conversions with `Analyze = true`. |
-| `ConversionOptions` | Set `TickHz`, `VolumeMode`, `TransposeOutOfRange`, `Dpcm`, `DpcmRoles`, `MegaDriveDrums`, `Analyze` and `SourceName`. Use `SpcUseDac` for SPC percussion on Mega Drive. |
+| `ConversionOptions` | Set `TickHz`, `VolumeMode`, `TransposeOutOfRange`, `Dpcm`, `DpcmRoles`, `MegaDriveDrums`, `Analyze` and `SourceName`. Use `DurationSeconds` for SPC input duration and `SpcUseDac` for SPC percussion on Mega Drive. |
 | `DemoSongs` | Create synthetic NES logs with `FourChannel()`, `DrumKit()` or `SampledBass()`. |
 | `WavFile.Encode`, `SpectrogramImage.EncodePng` | Encode renders as WAV files or a comparison image. |
 
 When the input already drives the target chip, the library returns the
-original decompressed VGM and sets `output.unchanged`. It skips comparison
+original decompressed file and sets `output.unchanged`. It skips comparison
 renders, so even with analysis enabled there are no WAV or PNG companions.
 
 Malformed input raises `VgmFormatException`. The size limit is 64 MiB
@@ -151,6 +152,38 @@ The reader derives duration and loop timing from the command stream.
 Unsupported chips, chip combinations, expansion registers and commands
 raise `UnsupportedChipException`. An explicit `TickHz` outside 1–1,000
 raises `ArgumentOutOfRangeException`.
+
+## Super NES output
+
+```bash
+soulconverter convert drums.vgm --to snes -o drums.spc
+soulconverter convert effect.gb.vgz --to spc --report out --wav --spectrogram
+```
+
+```csharp
+var snapshot = VgmConverter.Convert(File.ReadAllBytes("drums.vgm"), SoundChip.SnesDsp);
+File.WriteAllBytes("drums.spc", snapshot.OutputBytes);
+```
+
+The SPC v0.30 file contains an SPC700 player, initial CPU and DSP state,
+a BRR sample bank and ID666 metadata. Timer 0 schedules register changes
+at 0.5 ms resolution. The xid6 tags preserve fractional durations and loop
+points. The player skips the intro on repeat and releases all voices at
+the end of a one-shot. In a batch, give each input a distinct stem to
+avoid collisions such as `song.vgz` and `song.vgm` both producing `song.spc`.
+
+The bank includes pulse waves and the 32-step NES triangle. The writer also
+encodes Game Boy wave RAM and reserves a voice for NES DPCM or Mega Drive
+DAC samples when present. Noise uses the S-DSP noise generator. FM tones
+use pulses selected by brightness. Notes above the DSP pitch range are
+clamped. Up to eight voices can play together, including noise and samples.
+
+The player, sequence, sample directory and BRR data share 64 KiB. If space
+runs out, the writer can downsample or omit samples or shorten the sequence
+and end it in silence. The `spc-capacity` warning identifies these cases.
+Check `output.brr_bytes`, `output.brr_samples`, `output.sequence_bytes`,
+`output.loop_start_seconds` and `output.duration_seconds` in the report.
+The maximum duration is 600 seconds or 120,000 ticks, whichever comes first.
 
 ## Super NES input
 
@@ -167,7 +200,7 @@ soulconverter convert song.spc --to gg -o song.gg.vgz
 soulconverter convert song.spc --to md -o song.md.vgz
 ```
 
-`VgmConverter.DetectChip` recognizes `SoundChip.SnesDsp` as input only.
+`VgmConverter.DetectChip` identifies `SoundChip.SnesDsp` from the header.
 An SPC snapshot contains the SPC700 program, RAM and DSP registers.
 SoulConverter runs the program in memory, tracks all eight voices and
 estimates pitch from BRR sample periodicity and playback speed. It needs
@@ -190,14 +223,21 @@ expects more data from the console may stop playing.
   and `dac.hits` counts the hits. Set `SpcUseDac = false` in the API to
   synthesize percussion with FM for players without DAC support.
 
-The reader takes the intro and one loop from xid6 tags. ID666 alone
-supplies a duration in seconds without a loop. The fallback is 180 seconds.
-SPC input is limited to 600 seconds and 120,000 ticks, so higher tick
-rates can shorten the maximum duration.
+The reader takes the intro and one loop from xid6 tags. It also reads
+text and binary ID666 play times and fades. The fallback is 180 seconds.
+SPC input is limited to 600 seconds and 120,000 ticks. Without a declared
+loop, xid6 ending or fade, the reader looks for three identical passes
+at the end, each at least half a second long and containing note attacks.
+Repeated bars can resemble a loop. To play a fixed length without automatic
+loops or fades, pass `--duration 12.5` or use
+`new ConversionOptions { DurationSeconds = 12.5 }`.
 
-Pitch and envelopes are estimates. Echo and pitch modulation are omitted.
-The analysis reference and source WAV synthesize the reduced arrangement
-with three tones and noise. Use an SPC player to hear the original mix.
+For conversions in either direction, `Analyze = true`, `--report`, `--wav`
+and `--spectrogram` use the actual SPC file as the reference. The renderer
+mixes eight BRR voices at 32 kHz with noise, pitch modulation and filtered
+echo, then resamples the mix to 44,100 Hz mono. Pitch estimates, linear
+interpolation, envelopes and echo approximate the original hardware.
+Per-channel metrics compare three tonal roles and noise.
 
 ## How conversion works
 
@@ -205,8 +245,8 @@ The reader replays the source chip's envelopes, sweeps, length and linear
 counters, frame sequencer, FM operators and sample triggers as applicable.
 It produces a timeline of pitch, volume, timbre, noise, samples and panning.
 A writer arranges those voices for the available channels and emits timed
-register writes. Four readers and four writers cover twelve cross-chip VGM
-conversions. SPC adds another reader.
+register writes. Five readers and five writers cover twenty cross-chip
+conversions, including eight involving SPC.
 
 | Part | NES 2A03 | Game Boy DMG | SN76489 | Mega Drive |
 |---|---|---|---|---|
@@ -536,7 +576,9 @@ historical name, `SixDirectionsTests` covers all twelve cross-chip VGM
 directions. An independent decoder checks a hand-written score for
 pitch (within 20 cents modulo octaves), timing (one frame at either end)
 and volume (one target step). Additional tests cover sample playback,
-loops, silence, channel allocation and synthetic SPC snapshots.
+loops, silence, channel allocation and synthetic SPC snapshots. A separate
+test interpreter executes the embedded SPC700 player and decodes BRR data
+to verify timing, pitch, volume, stereo, looping and sample preservation.
 
 [DotnetDeployer.Fleet](https://github.com/SuperJMN/DotnetDeployer.Fleet)
 publishes the `SoulConverter` library and `SoulConverter.Tool` global tool

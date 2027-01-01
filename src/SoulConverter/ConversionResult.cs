@@ -13,6 +13,9 @@ public sealed record ConversionWarning(string Code, string Message)
 /// <summary>The identifiers <see cref="ConversionWarning.Code"/> takes.</summary>
 public static class WarningCodes
 {
+    /// <summary>SPC RAM, directory or playback limits required a shorter sequence or smaller bank.</summary>
+    public const string SpcCapacity = "spc-capacity";
+
     /// <summary>The converted log never sounds: nothing in the source can play on the target.</summary>
     public const string Silent = "silent";
 
@@ -83,8 +86,11 @@ public sealed class ConversionResult
         Dpcm = dpcm;
     }
 
-    /// <summary>The target chip's log, as an uncompressed VGM file.</summary>
+    /// <summary>The uncompressed target file. A playable SPC snapshot for SnesDsp, a VGM log otherwise.</summary>
     public byte[] Vgm { get; }
+
+    /// <summary>Format-neutral alias for <see cref="Vgm"/>.</summary>
+    public byte[] OutputBytes => Vgm;
 
     /// <summary>The chip the source log drives.</summary>
     public SoundChip Source { get; }

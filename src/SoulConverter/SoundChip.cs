@@ -15,7 +15,7 @@ public enum SoundChip
     /// <summary>The Sega Mega Drive / Genesis sound hardware: YM2612 (6 FM channels + DAC) with companion SN76489 PSG.</summary>
     MegaDriveYm2612,
 
-    /// <summary>The Super NES S-DSP, read from an SPC snapshot. Input only.</summary>
+    /// <summary>The Super NES S-DSP, stored in a standalone SPC snapshot.</summary>
     SnesDsp,
 }
 

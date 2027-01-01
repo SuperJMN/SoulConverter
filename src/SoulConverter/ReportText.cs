@@ -19,7 +19,8 @@ public static class ReportText
             $"source : {Text(source["name"])}",
             Line($"         {format}, {Text(source["system"])} @ {Int(source["clock_hz"])} Hz, {Number(source["duration_seconds"]):0.00}s, {Int(source["register_writes"])} writes")
                 + (source["loop_sample"] is { } loop && loop.GetValue<int>() != 0 ? $", loop @ sample {loop.GetValue<int>()}" : string.Empty),
-            Line($"output : {Text(output["system"])}, {Int(output["bytes"])} bytes, {Number(output["duration_seconds"]):0.00}s, {Int(output["register_writes"])} writes, commands {string.Join(' ', output["commands"]!.AsArray().Select(Text))}"),
+            Line($"output : {Text(output["system"])}, {Int(output["bytes"])} bytes, {Number(output["duration_seconds"]):0.00}s, {Int(output["register_writes"])} writes")
+                + (output["commands"]!.AsArray().Count > 0 ? $", commands {string.Join(' ', output["commands"]!.AsArray().Select(Text))}" : string.Empty),
         };
 
         if (output["unchanged"] is not null)

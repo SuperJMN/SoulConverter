@@ -109,15 +109,17 @@ internal static class TimelineSynth
             }
         }
 
-        var frequencies = new Dictionary<string, double[]>
+        return new RenderedAudio(samples, Frequencies(frames));
+    }
+
+    internal static Dictionary<string, double[]> Frequencies(List<MusicalFrame> frames) =>
+        new()
         {
             ["pulse1"] = [.. frames.Select(frame => frame.Tone1.Playing ? frame.Tone1.FrequencyHz : 0.0)],
             ["pulse2"] = [.. frames.Select(frame => frame.Tone2.Playing ? frame.Tone2.FrequencyHz : 0.0)],
             ["triangle"] = [.. frames.Select(frame => frame.Tone3.Playing ? frame.Tone3.FrequencyHz : 0.0)],
             ["noise"] = [.. frames.Select(frame => frame.Noise.Playing ? frame.Noise.ClockRateHz : 0.0)],
         };
-        return new RenderedAudio(samples, frequencies);
-    }
 
     // Replays each triggered sample at its own rate, resampled to 44100 Hz. The DMC was
     // monophonic, so a sample is cut where the next one starts instead of mixed with it.

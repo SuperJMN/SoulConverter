@@ -8,8 +8,8 @@ using SoulConverter.Spc;
 namespace SoulConverter;
 
 /// <summary>
-/// Converts VGM/VGZ logs and Super NES SPC snapshots to NES, Game Boy, Sega PSG and
-/// Mega Drive logs. Everything happens in memory: bytes in, bytes and warnings
+/// Converts VGM/VGZ logs and Super NES SPC snapshots in either direction for NES,
+/// Game Boy, Sega PSG and Mega Drive. Everything happens in memory: bytes in, bytes and warnings
 /// out, nothing printed and no files touched.
 /// </summary>
 public static class VgmConverter
@@ -19,7 +19,8 @@ public static class VgmConverter
 
     /// <summary>
     /// Converts <paramref name="source"/>, an SPC snapshot or a VGM/VGZ log of one of the supported chips
-    /// (found from its header), into an uncompressed VGM for <paramref name="target"/>.
+    /// (found from its header), into a standalone SPC snapshot for <see cref="SoundChip.SnesDsp"/>
+    /// or an uncompressed VGM for any other <paramref name="target"/>.
     /// Same-chip conversion preserves the decompressed bytes and skips audio analysis.
     /// </summary>
     /// <exception cref="VgmFormatException">The source is not a readable VGM log or SPC snapshot.</exception>
@@ -37,11 +38,12 @@ public static class VgmConverter
 
         var name = options.SourceName ?? "<memory>";
         var data = VgmLogReader.Decompress(source.Span);
-        if (target == SoundChip.SnesDsp) throw new UnsupportedChipException("SPC is an input format only");
+        RenderedAudio? reference = null;
         MusicalTimeline timeline;
         if (SpcReader.Recognize(data, name))
         {
-            timeline = SpcReader.Read(data, name, options.TickHz, target, options.SpcUseDac);
+            var readOptions = target == SoundChip.SnesDsp ? options with { Analyze = false } : options;
+            timeline = SpcReader.Read(data, name, readOptions, target, out reference);
         }
         else
         {
@@ -56,8 +58,8 @@ public static class VgmConverter
             return SameChip(data, log, timeline, options, name);
         }
 
-        var writer = ChipFormats.For(target);
-        var written = writer.Write(timeline, options);
+        var spc = target == SoundChip.SnesDsp;
+        var written = spc ? SpcWriter.Write(timeline, options) : ChipFormats.For(target).Write(timeline, options);
         var warnings = new List<ConversionWarning>();
         if (written.Silent)
         {
@@ -69,7 +71,7 @@ public static class VgmConverter
         if (log.Chip == SoundChip.SnesDsp)
         {
             warnings.Add(new ConversionWarning(WarningCodes.Timbre,
-                "SPC sample pitches and envelopes are estimated. Echo and pitch modulation are omitted."));
+                "SPC sample pitches and envelopes are estimated. The target arrangement approximates the original DSP mix."));
         }
         warnings.AddRange(written.Warnings);
 
@@ -78,7 +80,7 @@ public static class VgmConverter
             ["tick_hz"] = options.TickHz,
             ["volume_mode"] = options.VolumeMode == VolumeMode.Envelope ? "envelope" : "retrigger",
             ["transpose_out_of_range"] = options.TransposeOutOfRange,
-            ["dpcm"] = log.Chip == SoundChip.SnesDsp && target == SoundChip.Nes2A03 && written.Sections.ContainsKey("dmc")
+            ["dpcm"] = spc ? "BRR" : log.Chip == SoundChip.SnesDsp && target == SoundChip.Nes2A03 && written.Sections.ContainsKey("dmc")
                 ? "native" : Dmg.Preset.For(options.Dpcm).Name,
         };
         if (target == SoundChip.MegaDriveYm2612)
@@ -102,14 +104,19 @@ public static class VgmConverter
         var metrics = new JsonObject();
         if (options.Analyze)
         {
-            if (log.Chip == SoundChip.SnesDsp)
+            if (reference != null || spc)
+                settings["analysis_reference"] = "eight-voice S-DSP synthesis from BRR samples";
+            var sourceRender = reference ?? ChipFormats.For(log.Chip).Render(log, timeline.OnGrid ? timeline : null, options.TickHz);
+            RenderedAudio targetRender;
+            if (spc)
             {
-                settings["analysis_reference"] = "three-tone synthesis of the SPC arrangement";
+                SpcReader.Read(written.Vgm, "<converted>", options with { DurationSeconds = null }, target, out var rendered);
+                targetRender = rendered!;
             }
-            var sourceRender = log.Chip == SoundChip.SnesDsp
-                ? TimelineSynth.Render(PolyphonyReducer.Reduce(timeline).Timeline)
-                : ChipFormats.For(log.Chip).Render(log, timeline.OnGrid ? timeline : null, options.TickHz);
-            var targetRender = writer.Render(VgmLogReader.Read(written.Vgm, "<converted>"), null, options.TickHz, directTones: true);
+            else
+            {
+                targetRender = ChipFormats.For(target).Render(VgmLogReader.Read(written.Vgm, "<converted>"), null, options.TickHz, directTones: true);
+            }
             sourceAudio = sourceRender.Samples;
             targetAudio = targetRender.Samples;
             metrics = Metrics.Compare(sourceRender, targetRender, "source", "target", written.ToneMapping);
@@ -207,7 +214,7 @@ public static class VgmConverter
                 ["bytes"] = data.Length,
                 ["duration_seconds"] = Math.Round(log.DurationSeconds, 3),
                 ["register_writes"] = log.DspWriteCount ?? log.Writes.Count,
-                ["commands"] = Commands(data),
+                ["commands"] = log.Chip == SoundChip.SnesDsp ? new JsonArray() : Commands(data),
                 ["unchanged"] = true,
             },
             ["settings"] = new JsonObject { ["tick_hz"] = options.TickHz },
@@ -235,9 +242,9 @@ public static class VgmConverter
         {
             ["system"] = target.DisplayName(),
             ["bytes"] = written.Vgm.Length,
-            ["duration_seconds"] = Math.Round(BitConverter.ToUInt32(written.Vgm, 0x18) / (double)VgmLog.SampleRate, 3),
+            ["duration_seconds"] = target == SoundChip.SnesDsp ? null : Math.Round(BitConverter.ToUInt32(written.Vgm, 0x18) / (double)VgmLog.SampleRate, 3),
             ["register_writes"] = written.RegisterWrites,
-            ["commands"] = Commands(written.Vgm),
+            ["commands"] = target == SoundChip.SnesDsp ? new JsonArray() : Commands(written.Vgm),
         };
         foreach (var (key, value) in written.Output.ToList())
         {

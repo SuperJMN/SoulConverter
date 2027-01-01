@@ -15,6 +15,7 @@ internal readonly record struct SpcVoice(Instrument? Instrument, int Pitch, int 
 internal sealed class SpcArrangement
 {
     private readonly Dictionary<Instrument, (Timbre Timbre, double Hz)> fmDrums = [];
+    private readonly HashSet<Instrument> effects = [];
     private readonly Dictionary<Instrument, SampleRef?> drums = [];
     public Dictionary<SampleRef, DecodedSample> Samples { get; } = [];
     public List<PcmHit> Percussion { get; } = [];
@@ -27,9 +28,10 @@ internal sealed class SpcArrangement
     public SpcArrangement(List<SpcVoice[]> snapshots, SoundChip target, bool useDac = true)
     {
         this.useDac = useDac;
+        if (target == SoundChip.SnesDsp) return; // Reference playback uses the original samples.
         var crowded = snapshots.Any(frame => frame.Count(v => v.Hz >= 16) > 3);
         var hits = snapshots.SelectMany(frame => frame)
-            .Where(v => v.Trigger && v.NoiseHz == 0 && v.Pitch > 0 && v.Instrument?.Pcm != null)
+            .Where(v => v.Trigger && v.NoiseHz == 0 && v.Pitch > 0 && v.Instrument is { Loops: false })
             .GroupBy(v => v.Instrument!)
             .OrderByDescending(group => group.Key.Hz == 0).ThenByDescending(group => group.Count());
         // Leave cartridge space for code and other assets. A packed DMC
@@ -44,12 +46,20 @@ internal sealed class SpcArrangement
             var rates = group.GroupBy(v => Math.Round(12 * Math.Log2(v.Rate))).OrderByDescending(g => g.Count()).ToList();
             if (rates.Count > 2) continue;
             var rate = rates[0].First().Rate;
-            if (target == SoundChip.MegaDriveYm2612)
+            var decoded = new DecodedSample(new SampleRef(0, instrument.Length, 0, rate), instrument.Pcm, rate);
+            var features = Dpcm.ExtractFeatures(decoded);
+            var role = Dpcm.Classify(features).Role;
+            if (role == DpcmRole.NoiseSfx && features.Duration >= 0.25 && !features.PercussiveDecay)
             {
-                if (FmDrum(instrument, rate, group.Count()) is { } drum) fmDrums[instrument] = drum;
+                effects.Add(instrument);
                 continue;
             }
-            if (instrument.Hz > 0 && (!crowded || group.Count() < 4 || hit.Hz > 160)) continue;
+            if (target == SoundChip.MegaDriveYm2612)
+            {
+                if (FmDrum(instrument, rate, group.Count(), features, role) is { } drum) fmDrums[instrument] = drum;
+                continue;
+            }
+            if (instrument.Hz > 0 && !features.PercussiveDecay && (!crowded || group.Count() < 4 || hit.Hz > 160)) continue;
             duration = instrument.Length / rate;
             var cost = (int)Math.Ceiling(duration * 4200) + 80;
             if (target == SoundChip.Nes2A03 && cost <= budget && duration <= 0.9)
@@ -58,7 +68,7 @@ internal sealed class SpcArrangement
                 // The encoder normally brings every hit to full scale. Keep
                 // quieter drums behind the melody even when struck repeatedly.
                 var gain = Math.Clamp(hit.Volume / 12.0, 0.18, 0.6);
-                Samples.Add(sample, new DecodedSample(sample, instrument.Pcm!, rate, gain));
+                Samples.Add(sample, new DecodedSample(sample, instrument.Pcm, rate, gain));
                 drums.Add(instrument, sample);
                 budget -= cost;
             }
@@ -71,15 +81,13 @@ internal sealed class SpcArrangement
 
     // A snare's resonant body can look like a bass note. Check the
     // sample's actual decay and spectral balance at its usual pitch.
-    private static (Timbre, double)? FmDrum(Instrument instrument, double rate, int hits)
+    private static (Timbre, double)? FmDrum(Instrument instrument, double rate, int hits, SampleFeatures features, DpcmRole role)
     {
         if (instrument.Hz > 0 && (hits < 3 || instrument.Hz * rate / 32000 >= 180)) return null;
-        var pcm = new DecodedSample(new SampleRef(0, instrument.Length, 0, rate), instrument.Pcm!, rate);
-        var features = Dpcm.ExtractFeatures(pcm);
         if (instrument.Hz > 0 && !features.PercussiveDecay) return null;
-        if (instrument.Hz == 0 && features.High > 0.4 && features.EffectiveDuration > 0.12)
+        if (instrument.Hz == 0 && (role == DpcmRole.Hat || features.High > 0.4 && features.EffectiveDuration > 0.12))
             return (Timbre.Cymbal, Math.Clamp(features.CentroidHz / 12, 150, 280));
-        if (features.Low > 0.65 && features.High < 0.08)
+        if (role == DpcmRole.Kick || features.Low > 0.65 && features.High < 0.08)
             return (Timbre.Kick, Math.Clamp(features.PitchHz, 52, 96));
 
         // Follow the measured shell resonance. The noisy attack has its own
@@ -112,7 +120,7 @@ internal sealed class SpcArrangement
                             Timbre.Kick => 0.30 + v.Volume * 0.14,
                             _ => 0.12 + v.Volume * 0.07,
                         });
-                        Percussion.Add(new PcmHit(sample, instrument.Pcm!, v.Rate, gain));
+                        Percussion.Add(new PcmHit(sample, instrument.Pcm, v.Rate, gain));
                     }
                     continue;
                 }
@@ -140,14 +148,14 @@ internal sealed class SpcArrangement
                 }
                 continue;
             }
-            if (v.NoiseHz > 0 || instrument.Hz == 0)
+            if (v.NoiseHz > 0 || instrument.Hz == 0 || effects.Contains(instrument))
             {
                 var rate = v.NoiseHz > 0 ? v.NoiseHz : v.Pitch * 2;
                 if (v.Volume > noise.Volume) noise = new NoiseVoice(true, rate, v.Volume, Retriggered: v.Trigger);
                 continue;
             }
             if (v.Hz < 16) continue;
-            tones[i] = new ToneVoice(true, v.Hz, v.Volume, Timbre: Timbre.Wave, Retriggered: v.Trigger,
+            tones[i] = new ToneVoice(true, v.Hz, v.Volume, Duty: instrument.Duty, Brightness: instrument.Brightness, Timbre: Timbre.Wave, Retriggered: v.Trigger,
                 PanLeft: v.Left, PanRight: v.Right, InRelease: v.Release, VoiceId: i);
             playing[i] = true;
         }

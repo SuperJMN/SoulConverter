@@ -17,7 +17,7 @@ public static class CommandLine
 
     private const string Usage =
         """
-        usage: soulconverter convert INPUT [-o OUT] [--to auto|nes|gb|sms|gg|md] [--tick-hz N]
+        usage: soulconverter convert INPUT [-o OUT] [--to auto|nes|gb|sms|gg|md|snes] [--tick-hz N] [--duration SECONDS]
                                      [--volume-mode envelope|retrigger] [--no-transpose]
                                      [--dpcm off|safe|balanced|full] [--variants]
                                      [--dpcm-role ADDR=ROLE]... [--dpcm-dump DIR]
@@ -27,7 +27,8 @@ public static class CommandLine
 
         Converts VGM/VGZ logs between the NES 2A03 (nes), the Game Boy DMG (gb), the
         SN76489 of the Master System and Game Gear (sms) and the Sega Mega Drive
-        YM2612 + SN76489 (md). INPUT is a VGM, VGZ, SPC or directory.
+        YM2612 + SN76489 (md) and Super NES (snes or spc). INPUT is a VGM, VGZ, SPC or directory.
+        --duration overrides SPC playback time in seconds (up to 600).
         --volume-mode defaults to envelope on gb, fitting DMG hardware envelopes to
         software fades; use retrigger for exact per-tick volume writes.
         --dpcm / --variants re-synthesise NES DPCM and Mega Drive DAC percussion on gb
@@ -147,6 +148,14 @@ public static class CommandLine
             _ => throw new ArgumentException("a Mega Drive log has multiple possible targets; say which with --to nes, --to gb or --to sms"),
         };
         var destination = OutputPath(source, arguments.Out, batch, target);
+        if (target == SoundChip.SnesDsp && !destination.EndsWith(".spc", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("SNES output requires a .spc file");
+        if (batch && target == SoundChip.SnesDsp && File.Exists(destination)
+            && Path.GetDirectoryName(Path.GetFullPath(source)) == Path.GetDirectoryName(Path.GetFullPath(destination)))
+        {
+            if (Path.GetFullPath(source) == Path.GetFullPath(destination)) return;
+            throw new ArgumentException("SPC output would overwrite another input. Choose a separate output directory.");
+        }
         var options = new ConversionOptions
         {
             VolumeMode = arguments.VolumeMode,
@@ -155,6 +164,7 @@ public static class CommandLine
             DpcmRoles = arguments.DpcmRoles,
             MegaDriveDrums = arguments.MegaDriveDrums,
             Analyze = !arguments.Quiet || arguments.Wav || arguments.Spectrogram || arguments.Report is not null,
+            DurationSeconds = arguments.DurationSeconds,
             SourceName = Path.GetFullPath(source),
         };
         if (arguments.TickHz is { } explicitTickHz)
@@ -194,7 +204,7 @@ public static class CommandLine
 
         // `.vgz` is not a different format, it is a gzipped VGM. Writing the plain bytes under
         // that name produces a file some players refuse to open.
-        File.WriteAllBytes(destination, destination.EndsWith(".vgz", StringComparison.OrdinalIgnoreCase) ? Gzip(result.Vgm) : result.Vgm);
+        File.WriteAllBytes(destination, destination.EndsWith(".vgz", StringComparison.OrdinalIgnoreCase) ? Gzip(result.OutputBytes) : result.OutputBytes);
         result.Report["output"]!["path"] = Path.GetFullPath(destination);
 
         var stem = SidecarStem(destination);
@@ -264,7 +274,7 @@ public static class CommandLine
         var stem = Path.GetFileName(source);
         var extension = SourceExtensions.FirstOrDefault(candidate => stem.EndsWith(candidate, StringComparison.OrdinalIgnoreCase));
         stem = extension is null ? stem : stem[..^extension.Length];
-        var name = $"{stem}.{Suffix(target)}.vgm";
+        var name = target == SoundChip.SnesDsp ? $"{stem}.spc" : $"{stem}.{Suffix(target)}.vgm";
         if (@out is null)
         {
             return Path.Combine(Path.GetDirectoryName(source) ?? string.Empty, name);
@@ -312,6 +322,8 @@ public static class CommandLine
 
         public SoundChip? To { get; private set; }
 
+        public double? DurationSeconds { get; private set; }
+
         public double? TickHz { get; private set; }
 
         public VolumeMode VolumeMode { get; private set; } = ConversionOptions.Default.VolumeMode;
@@ -351,12 +363,19 @@ public static class CommandLine
                         parsed.To = Value(args, ref index) switch
                         {
                             "auto" => null,
+                            "snes" or "spc" => SoundChip.SnesDsp,
                             "nes" => SoundChip.Nes2A03,
                             "gb" => SoundChip.GameBoyDmg,
                             "sms" or "gg" => SoundChip.Sn76489,
                             "md" or "genesis" or "ym2612" => SoundChip.MegaDriveYm2612,
-                            var other => throw new ArgumentException($"--to expects auto, nes, gb, sms, gg or md, got '{other}'"),
+                            var other => throw new ArgumentException($"--to expects auto, nes, gb, sms, gg, md or snes, got '{other}'"),
                         };
+                        break;
+                    case "--duration":
+                        var seconds = Value(args, ref index);
+                        parsed.DurationSeconds = double.TryParse(seconds, NumberStyles.Float, CultureInfo.InvariantCulture, out var duration)
+                            && duration is > 0 and <= 600 ? duration
+                            : throw new ArgumentException("--duration expects seconds greater than 0 and at most 600");
                         break;
                     case "--tick-hz":
                         var text = Value(args, ref index);

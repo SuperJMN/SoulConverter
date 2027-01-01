@@ -1,7 +1,8 @@
 # SoulConverter
 
-Biblioteca .NET (y su línea de comandos) que convierte logs VGM de música y
-efectos de sonido entre cuatro chips, de cualquiera a cualquier otro:
+Biblioteca .NET y herramienta de línea de comandos para convertir música y
+efectos de sonido entre cinco sistemas. Admite VGM y VGZ para las consolas
+de 8 bits y Mega Drive, y SPC para Super NES, en ambos sentidos.
 
 | Chip | Consola | En la línea de comandos |
 |---|---|---|
@@ -9,25 +10,46 @@ efectos de sonido entre cuatro chips, de cualquiera a cualquier otro:
 | **DMG** | Game Boy | `gb` |
 | **SN76489** | Master System, Game Gear | `sms` o `gg` |
 | **YM2612 + SN76489** | Sega Mega Drive / Genesis | `md` (`genesis`, `ym2612`) |
+| **SPC700 + S-DSP** | Super NES | `snes` o `spc` |
 
-Los cuatro chips no son equivalentes, así que una conversión no es una traducción
-de registros: el log de origen **se reproduce** (envolventes, contadores de
-longitud, barridos, contador lineal, secuenciador de frames, operadores FM y DAC),
-de ahí sale el estado *musical* (qué notas, con qué volumen, con qué timbre, en
-cada instante) y ese estado se vuelve a escribir como registros del chip de
-destino (reduciendo polifonía automáticamente si el destino tiene menos voces).
+Cada lector reproduce el origen en memoria y crea una línea temporal con las
+notas, el volumen, el timbre, las muestras y el panorama de cada voz. Cada
+escritor adapta esa información al chip de destino y reduce la polifonía
+cuando faltan canales. Los cinco lectores y escritores cubren las veinte
+direcciones de conversión.
 
+## Super NES como destino
+
+```bash
+soulconverter convert tema.nes.vgz --to snes -o tema.spc
+soulconverter convert efecto.gb.vgm --to spc --report out --wav --spectrogram
 ```
-                 ┌─ lector 2A03 ─┐                      ┌─ escritor 2A03 ─┐
-                 ├─ lector DMG ──┤                      ├─ escritor DMG ──┤
-IN.vgm / .vgz ──▶├─ lector SN ───┤──▶ estado musical ──▶├─ escritor SN ───┤──▶ OUT.vgm
-                 └─ lector MD ───┘   (N tonos, ruido,   └─ escritor MD ───┘
-                                      muestras, pan)
+
+```csharp
+var resultado = VgmConverter.Convert(datos, SoundChip.SnesDsp);
+File.WriteAllBytes("tema.spc", resultado.OutputBytes);
 ```
 
-Cada chip es un lector y un escritor del mismo modelo, de modo que las doce
-direcciones son cuatro lectores y cuatro escritores, y un chip nuevo es un lector
-y un escritor más, no más parejas escritas a mano.
+El archivo SPC v0.30 es autónomo. Incluye la CPU y el DSP inicializados,
+los metadatos ID666 y la duración y el bucle en xid6. El programa SPC700
+usa el temporizador 0 para reproducir los cambios de registro con una
+resolución de 0,5 ms. Si el original tiene introducción, al repetir vuelve
+al primer instante del bucle. Los efectos sin bucle terminan en silencio.
+
+El banco BRR contiene pulsos, el triángulo de 32 pasos y las formas de onda
+programadas en la RAM del Game Boy. Las voces FM se aproximan con pulsos
+según su brillo. El ruido usa el generador del S-DSP. Si hay DPCM o DAC,
+se reserva una voz para reproducir esas muestras en BRR. El resto de las
+ocho voces queda disponible para tonos. Las notas demasiado agudas se
+limitan al rango del S-DSP.
+
+El programa, el directorio, las muestras y la secuencia comparten 64 KiB.
+Si falta espacio, el conversor puede reducir la frecuencia de muestreo,
+omitir muestras o acortar la secuencia. El aviso `spc-capacity` indica
+qué ha ocurrido. Consulta `output.brr_bytes`, `output.brr_samples`,
+`output.sequence_bytes` y `output.duration_seconds` en el informe. Un
+archivo recortado termina en silencio. El límite de reproducción es de
+600 segundos o 120 000 ticks, lo que se alcance antes.
 
 ## Super NES como origen
 
@@ -46,7 +68,7 @@ soulconverter convert tema.spc --to md -o tema.md.vgz
 ```
 
 La API acepta los mismos bytes en `VgmConverter.Convert`. Detecta
-`SoundChip.SnesDsp` por la cabecera y solo lo admite como entrada. Game Gear
+`SoundChip.SnesDsp` por la cabecera. Game Gear
 y Master System comparten `SoundChip.Sn76489` y el sufijo automático `.sms.vgm`.
 NES, GB y los dos PSG reducen la polifonía a tres tonos y ruido. Mega Drive
 mezcla los golpes BRR superpuestos a 16 kHz en el DAC del YM2612 y conserva
@@ -73,16 +95,22 @@ frente a los ecos y atenúa el acompañamiento. En NES puede empaquetar hasta
 único canal y se reutiliza la afinación más frecuente de cada muestra.
 La ROM de RetroSharp incorpora esos datos durante la compilación.
 
-La conversión aproxima tonos, envolventes y percusión. Omite el eco y la
-modulación de tono. Los SPC que dependen de nuevas cargas desde la consola
-no son autónomos. El análisis y el WAV de referencia usan una síntesis de las
-voces reducidas a tres tonos y ruido. Para escuchar la mezcla original, usa
-un reproductor de SPC.
+La duración se toma de xid6 o de ID666 (texto o binario), incluyendo el
+fundido final. Si hay un bucle en xid6 se conserva una pasada completa.
+Cuando faltan las etiquetas de tiempo se usan 180 segundos. Sin bucle
+declarado ni fundido, se buscan tres repeticiones idénticas al final, de
+al menos medio segundo y con ataques. Esta heurística puede confundir un
+compás repetido con un bucle. Para fijar una duración y omitir los bucles
+y fundidos automáticos, usa `--duration 12.5` o
+`new ConversionOptions { DurationSeconds = 12.5 }` al leer el SPC.
 
-Las etiquetas xid6 permiten conservar la introducción y una vuelta completa
-del bucle. Con solo ID666 se usa la duración en segundos, sin inventar un
-bucle. Sin duración se leen 180 segundos. Se admiten hasta 600 segundos y
-120 000 ticks por archivo.
+Con `Analyze = true`, `--report`, `--wav` o `--spectrogram`, la referencia
+SPC se obtiene ejecutando el propio archivo. Mezcla las ocho voces BRR
+a 32 kHz con envolventes, ruido, modulación de tono y eco con filtro FIR,
+y entrega audio mono a 44,1 kHz. Las métricas por canal comparan tres
+partes tonales y ruido. La interpolación lineal, las envolventes y el eco
+son aproximaciones. Los SPC que dependen de nuevas cargas desde la consola
+pueden quedar incompletos.
 
 ## La biblioteca
 
@@ -97,7 +125,7 @@ byte[] nes = File.ReadAllBytes("tema.nes.vgz");            // VGM o VGZ; el chip
 
 ConversionResult result = VgmConverter.Convert(nes, SoundChip.Sn76489);
 
-File.WriteAllBytes("tema.sms.vgm", result.Vgm);           // siempre VGM sin comprimir
+File.WriteAllBytes("tema.sms.vgm", result.Vgm);           // VGM sin comprimir para este destino
 foreach (var warning in result.Warnings)                   // lo que el destino no toca igual
     Console.WriteLine($"{warning.Code}: {warning.Message}");
 
@@ -114,19 +142,18 @@ Está compilada para .NET 10.
 | `VgmConverter.Convert(bytes, chip, opciones)` | convierte. Un log que ya es del chip de destino se devuelve tal cual. |
 | `VgmConverter.DetectChip(bytes)` | dice de qué chip es un log. |
 | `VgmConverter.AnalyzeDpcm(bytes)` | las muestras DPCM de un log de NES, decodificadas y clasificadas. |
-| `ConversionResult.Vgm`, `.Warnings`, `.IsSilent` | el log de destino, lo que se pierde (con un `Code` estable, ver `WarningCodes`) y si el resultado no suena nunca. |
+| `ConversionResult.OutputBytes` (alias de `.Vgm`), `.Warnings`, `.IsSilent` | el archivo de destino (SPC o VGM), lo que se pierde (con un `Code` estable, ver `WarningCodes`) y si el resultado no suena nunca. |
 | `ConversionResult.Report`, `.Summary` | el informe completo como JSON y su versión en texto. |
-| `ConversionOptions` | `TickHz`, `VolumeMode`, `TransposeOutOfRange`, `Dpcm`, `DpcmRoles`, `MegaDriveDrums`, `Analyze`, `SourceName`. |
+| `ConversionOptions` | `TickHz`, `VolumeMode`, `TransposeOutOfRange`, `Dpcm`, `DpcmRoles`, `MegaDriveDrums`, `SpcUseDac`, `DurationSeconds`, `Analyze`, `SourceName`. |
 | `DemoSongs` | tres logs de NES sintéticos para probar. |
 | `WavFile`, `SpectrogramImage` | escriben los renders de `Analyze` como WAV y como PNG comparativo. |
 
-Los errores de formato son `VgmFormatException`; un chip que no es ninguno de los
-tres (o un chip de expansión de la NES) es `UnsupportedChipException`, con el
+Los errores de formato son `VgmFormatException`; un chip sin soporte (o un chip de expansión de la NES) es `UnsupportedChipException`, con el
 nombre del chip en el mensaje.
 
 Como la entrada puede venir de cualquier sitio, hay límites: un log de más de
 64 MB (comprimido o descomprimido) o de más de una hora también es
-`VgmFormatException`, y `TickHz` va de 1 a 1000. La duración y el bucle salen de
+`VgmFormatException`, y `TickHz` va de 1 a 1000. En VGM, la duración y el bucle salen de
 los comandos del log, no de los totales de la cabecera, que pueden mentir.
 
 ## La línea de comandos
@@ -172,7 +199,8 @@ Desde el repositorio, sin instalar nada: `dotnet run --project src/SoulConverter
 
 | Opción | Efecto |
 |---|---|
-| `--to auto\|nes\|gb\|sms\|md` | chip de destino (`md` admite los alias `genesis` y `ym2612`). `auto` (por defecto) lleva un log de NES al Game Boy y uno de Game Boy a la NES; los logs de SN76489 y Mega Drive necesitan que indiques destino. |
+| `--to auto\|nes\|gb\|sms\|gg\|md\|snes\|spc` | chip de destino (`md` admite los alias `genesis` y `ym2612`). `auto` (por defecto) lleva un log de NES al Game Boy y uno de Game Boy a la NES; los archivos de SN76489, Mega Drive y Super NES necesitan que indiques destino. |
+| `--duration N` | duración explícita de una entrada SPC en segundos, mayor que cero y hasta 600. |
 | `--tick-hz N` | resolución de la rejilla de conversión (sigue la tasa de la cabecera VGM —50 Hz en PAL, 60 Hz en NTSC— por defecto, de 1 a 1000). Súbelo si el tema usa arpegios rápidos. |
 | `--volume-mode envelope` | (por defecto, destino Game Boy) ajusta la unidad de envolvente por hardware del Game Boy (64 Hz) a la curva de volumen de cada nota —incluidos los *fades* por software de NES, SN76489 y Mega Drive— con un único disparo por nota (re-anclando sólo si la curva diverge mucho). Suena limpio, sin zumbido a 60 Hz, y ocupa menos. |
 | `--volume-mode retrigger` | volumen fijo por tick igual al del origen, re-disparando el canal cada vez que cambia. Sigue la dinámica tick a tick, a costa de más bytes y cortes de fase en notas con *fade*. |
@@ -188,7 +216,7 @@ Desde el repositorio, sin instalar nada: `dotnet run --project src/SoulConverter
 | `--quiet` | solo imprime errores. |
 | `demo --song four-channel\|drum-kit\|sampled-bass` | cuál de los tres temas sintéticos escribir. |
 
-La extensión de salida decide el formato: `.vgm` sale en claro y `.vgz` sale
+Super NES genera un archivo `.spc`. En los demás destinos, `.vgm` sale en claro y `.vgz` sale
 **gzipeado de verdad**, que es lo único que distingue a los dos formatos.
 
 Código de salida: `0` correcto (aunque haya avisos), `2` si algún fichero de un

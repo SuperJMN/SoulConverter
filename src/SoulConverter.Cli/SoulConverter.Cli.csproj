@@ -8,7 +8,7 @@
     <ToolCommandName>soulconverter</ToolCommandName>
     <PackageId>SoulConverter.Tool</PackageId>
     <Authors>José Manuel Nieto</Authors>
-    <Description>The soulconverter command: converts VGM music and sound-effect logs between the NES 2A03, the Game Boy DMG, the SN76489 (Master System, Game Gear) and the Sega Mega Drive (YM2612 + SN76489). Accepts Super NES SPC input for all targets.</Description>
+    <Description>The soulconverter command: converts VGM music and sound-effect logs between the NES 2A03, the Game Boy DMG, the SN76489 (Master System, Game Gear) and the Sega Mega Drive (YM2612 + SN76489). Reads and writes standalone Super NES SPC snapshots.</Description>
     <PackageTags>vgm;spc;snes;chiptune;nes;2a03;gameboy;dmg;sn76489;master-system;game-gear;megadrive;genesis;ym2612;audio</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>

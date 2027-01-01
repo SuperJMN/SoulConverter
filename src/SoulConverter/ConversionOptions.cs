@@ -19,8 +19,8 @@ public sealed record ConversionOptions
 
     /// <summary>
     /// The resolution of the conversion grid, in ticks per second. When left unset, follows the
-    /// VGM header's playback rate (<c>0x24</c>, e.g. 50 Hz for PAL logs) and falls back to 60 Hz;
-    /// raise it when the source updates a voice several times per frame (fast arpeggios), at the
+    /// VGM header rate at <c>0x24</c> if it is 25–240 Hz and falls back to 60 Hz otherwise.
+    /// Raise it when the source updates a voice several times per frame (fast arpeggios), at the
     /// cost of size. Between <see cref="MinTickHz"/> and <see cref="MaxTickHz"/>.
     /// </summary>
     public double TickHz
@@ -35,15 +35,15 @@ public sealed record ConversionOptions
     public VolumeMode VolumeMode { get; init; } = VolumeMode.Envelope;
 
     /// <summary>
-    /// Raise notes below the target's range by whole octaves (and report it). When false, a Game
-    /// Boy target clamps them to its lowest note instead.
+    /// Raise low notes by whole octaves on Game Boy and SN76489 targets.
+    /// When false, clamp them to the channel's lowest note.
     /// </summary>
     public bool TransposeOutOfRange { get; init; } = true;
 
     /// <summary>What a Game Boy DMG or SN76489 target does with source DPCM or YM2612 DAC samples.</summary>
     public DpcmStrategy Dpcm { get; init; } = DpcmStrategy.Off;
 
-    /// <summary>Roles forced by hand for DPCM samples, by sample address (e.g. <c>0xEA80</c>).</summary>
+    /// <summary>Role overrides for NES DPCM or Mega Drive DAC samples, keyed by address (e.g. <c>0xEA80</c>).</summary>
     public IReadOnlyDictionary<int, DpcmRole>? DpcmRoles { get; init; }
 
     /// <summary>
@@ -56,9 +56,8 @@ public sealed record ConversionOptions
     public bool SpcUseDac { get; init; } = true;
 
     /// <summary>
-    /// Also render both logs and measure how alike they sound: fills <see cref="ConversionResult.SourceAudio"/>,
-    /// <see cref="ConversionResult.TargetAudio"/> and the report's metrics. Off by default because
-    /// a build does not need it and rendering takes far longer than converting.
+    /// For cross-chip conversions, render both logs and populate <see cref="ConversionResult.SourceAudio"/>,
+    /// <see cref="ConversionResult.TargetAudio"/> and the report's metrics. Defaults to false.
     /// </summary>
     public bool Analyze { get; init; }
 

@@ -7,7 +7,7 @@ efectos de sonido entre cuatro chips, de cualquiera a cualquier otro:
 |---|---|---|
 | **2A03** | NES / Famicom | `nes` |
 | **DMG** | Game Boy | `gb` |
-| **SN76489** | Master System, Game Gear | `sms` |
+| **SN76489** | Master System, Game Gear | `sms` o `gg` |
 | **YM2612 + SN76489** | Sega Mega Drive / Genesis | `md` (`genesis`, `ym2612`) |
 
 Los cuatro chips no son equivalentes, así que una conversión no es una traducción
@@ -28,6 +28,51 @@ IN.vgm / .vgz ──▶├─ lector SN ───┤──▶ estado musical ─
 Cada chip es un lector y un escritor del mismo modelo, de modo que las doce
 direcciones son cuatro lectores y cuatro escritores, y un chip nuevo es un lector
 y un escritor más, no más parejas escritas a mano.
+
+## Super NES como origen
+
+Cada archivo `.spc` contiene el programa del SPC700 y las muestras BRR de
+los instrumentos. SoulConverter ejecuta ese programa en memoria y sigue
+las ocho voces del S-DSP. A partir de la periodicidad de cada muestra y la
+velocidad de reproducción estima la altura de las notas. No necesita una
+ROM, un emulador instalado ni archivos de instrumentos externos.
+
+```bash
+soulconverter convert tema.spc --to nes -o tema.nes.vgz
+soulconverter convert tema.spc --to gb -o tema.gb.vgz
+soulconverter convert tema.spc --to sms -o tema.sms.vgz
+soulconverter convert tema.spc --to gg -o tema.gg.vgz
+soulconverter convert tema.spc --to md -o tema.md.vgz
+```
+
+La API acepta los mismos bytes en `VgmConverter.Convert`. Detecta
+`SoundChip.SnesDsp` por la cabecera y solo lo admite como entrada. Game Gear
+y Master System comparten `SoundChip.Sn76489` y el sufijo automático `.sms.vgm`.
+NES, GB y los dos PSG reducen la polifonía a tres tonos y ruido. Mega Drive
+mezcla los golpes BRR superpuestos a 16 kHz en el DAC del YM2612 y conserva
+cinco voces FM para melodía, bajo y acompañamiento. El banco PCM viaja en
+el propio VGM y el informe incluye el número de golpes en `dac.hits`.
+Si no detecta percusión muestreada, quedan disponibles las seis voces FM.
+Para reproductores sin DAC, `ConversionOptions.SpcUseDac = false` permite
+sintetizar caja, bombo y platos en FM. El PSG queda libre para efectos.
+
+Cuando faltan canales, el conversor reserva el primer pulso para la melodía
+estimada y el tercero para el bajo. Da preferencia a las voces sostenidas
+frente a los ecos y atenúa el acompañamiento. En NES puede empaquetar hasta
+6 KiB de percusión BRR como DPCM en el propio VGM. Los golpes comparten un
+único canal y se reutiliza la afinación más frecuente de cada muestra.
+La ROM de RetroSharp incorpora esos datos durante la compilación.
+
+La conversión aproxima tonos, envolventes y percusión. Omite el eco y la
+modulación de tono. Los SPC que dependen de nuevas cargas desde la consola
+no son autónomos. El análisis y el WAV de referencia usan una síntesis de las
+voces reducidas a tres tonos y ruido. Para escuchar la mezcla original, usa
+un reproductor de SPC.
+
+Las etiquetas xid6 permiten conservar la introducción y una vuelta completa
+del bucle. Con solo ID666 se usa la duración en segundos, sin inventar un
+bucle. Sin duración se leen 180 segundos. Se admiten hasta 600 segundos y
+120 000 ticks por archivo.
 
 ## La biblioteca
 

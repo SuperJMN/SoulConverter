@@ -57,6 +57,8 @@ internal sealed class VgmLog
     /// <summary>Companion chip clock in Hz, e.g. the SN76489 paired with a Mega Drive YM2612.</summary>
     public int SecondaryClockHz { get; init; }
 
+    public int? DspWriteCount { get; init; }
+
     public required int Version { get; init; }
 
     /// <summary>Playback rate declared in VGM header offset <c>0x24</c> (e.g. 50 for PAL, 60 for NTSC), or 0 if unset.</summary>

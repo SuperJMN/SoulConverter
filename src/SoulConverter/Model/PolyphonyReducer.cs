@@ -114,7 +114,9 @@ internal static class PolyphonyReducer
         var collapsed = new HashSet<int>();
         if (active.Count > maxTones)
         {
-            var maxLag = Math.Clamp((int)Math.Round(MaxEchoLagSeconds * timeline.TickHz), 1, 12);
+            // SPC drivers also use a delayed voice for a quieter echo.
+            var delay = timeline.Source == SoundChip.SnesDsp ? 0.2 : MaxEchoLagSeconds;
+            var maxLag = Math.Clamp((int)Math.Round(delay * timeline.TickHz), 1, 12);
             DetectChorusAndEchoes(frames, active, maxLag, collapsed);
         }
 
@@ -357,9 +359,12 @@ internal static class PolyphonyReducer
             .ThenByDescending(track => track.MeanAmplitude)
             .First().Channel;
 
+        var spc = timeline.Source == SoundChip.SnesDsp;
         var leadCandidates = remaining.Where(track => track.Channel != primaryBass).ToList();
         var primaryLead = leadCandidates
-            .OrderByDescending(track => (track.MeanAmplitude * Math.Sqrt(track.ActiveCount)) + (0.2 * track.PitchChanges) + (track.MedianHz is >= 240.0 and <= 1800.0 ? 2.0 : 0.0))
+            .OrderByDescending(track => spc
+                ? track.MeanAmplitude * Math.Sqrt(track.ActiveCount) * (track.MedianHz is >= 240 and <= 1800 ? 1.25 : 1)
+                : (track.MeanAmplitude * Math.Sqrt(track.ActiveCount)) + (0.2 * track.PitchChanges) + (track.MedianHz is >= 240.0 and <= 1800.0 ? 2.0 : 0.0))
             .ThenBy(track => track.Channel)
             .First().Channel;
 
@@ -401,15 +406,21 @@ internal static class PolyphonyReducer
             }
 
             maxSimultaneous = Math.Max(maxSimultaneous, playing.Count);
-            if (playing.Count > maxTones)
-            {
-                overflowFrames++;
-                droppedVoiceFrames += playing.Count - maxTones;
-            }
 
             // Score each playing voice to pick up to 3 winners.
             List<(int Channel, ToneVoice Voice)> winners;
-            if (playing.Count <= maxTones)
+            if (spc)
+            {
+                // Pick the lead and bass first. A new attack in the backing
+                // parts must not interrupt a sustained melody or move it to
+                // the fixed-volume triangle. Keep a rest in the bass line.
+                winners = playing.Where(item => item.Channel == primaryBass || item.Channel == primaryLead).ToList();
+                var freePulses = winners.Any(item => item.Channel == primaryLead) ? 1 : 2;
+                winners.AddRange(playing.Where(item => item.Channel != primaryBass && item.Channel != primaryLead)
+                    .OrderByDescending(item => item.Voice.Volume + (prevSlotChannel.Contains(item.Channel) ? 1 : 0))
+                    .Take(freePulses));
+            }
+            else if (playing.Count <= maxTones)
             {
                 winners = playing;
             }
@@ -426,6 +437,12 @@ internal static class PolyphonyReducer
                     .ToList();
             }
 
+            if (playing.Count > winners.Count)
+            {
+                overflowFrames++;
+                droppedVoiceFrames += playing.Count - winners.Count;
+            }
+
             // Place winners into the 3 target slots [0 = melody, 1 = harmony, 2 = bass] with stickiness.
             var assignedChannel = new[] { -1, -1, -1 };
             var assignedVoice = new ToneVoice[3];
@@ -439,10 +456,20 @@ internal static class PolyphonyReducer
                 assignedVoice[2] = bassWinner.Voice;
             }
 
+            if (spc)
+            {
+                var lead = winners.FirstOrDefault(item => item.Channel == primaryLead);
+                if (lead.Voice.Playing)
+                {
+                    assignedChannel[0] = primaryLead;
+                    assignedVoice[0] = lead.Voice;
+                }
+            }
+
             // Next, keep any surviving voice in its previous slot if still free.
             foreach (var item in winners)
             {
-                if (item.Channel == assignedChannel[2])
+                if (item.Channel == assignedChannel[2] || item.Channel == assignedChannel[0])
                 {
                     continue;
                 }
@@ -464,7 +491,7 @@ internal static class PolyphonyReducer
             foreach (var item in unplaced)
             {
                 int slot;
-                if (assignedChannel[2] == -1 && (item.Channel == primaryBass || (item.Voice.FrequencyHz <= BassCeilingHz && unplaced.Count > 1 && item.Channel == unplaced[^1].Channel)))
+                if (!spc && assignedChannel[2] == -1 && (item.Channel == primaryBass || (item.Voice.FrequencyHz <= BassCeilingHz && unplaced.Count > 1 && item.Channel == unplaced[^1].Channel)))
                 {
                     slot = 2;
                 }
@@ -495,6 +522,10 @@ internal static class PolyphonyReducer
                 if (assignedChannel[slot] >= 0)
                 {
                     var switched = prevSlotChannel[slot] != assignedChannel[slot];
+                    if (spc && assignedChannel[slot] != primaryLead && slot != 2)
+                    {
+                        assignedVoice[slot] = assignedVoice[slot] with { Volume = Math.Max(1, (int)Math.Round(assignedVoice[slot].Volume * 0.7)) };
+                    }
                     assignedVoice[slot] = assignedVoice[slot] with
                     {
                         Retriggered = assignedVoice[slot].Retriggered || (switched && !assignedVoice[slot].InRelease),

@@ -16,7 +16,7 @@ namespace SoulConverter.Md;
 /// panning; noise plays on the onboard SN76489; and NES DPCM samples are transcoded into a
 /// <c>0x67</c> type <c>0x00</c> PCM bank played natively on YM2612 channel 6 in DAC mode.
 /// </summary>
-internal static class MdWriter
+internal static partial class MdWriter
 {
     private const double FmClock = VgmWriter.Ym2612ClockHz;
     private const double PsgClock = VgmWriter.SnClockHz;
@@ -37,10 +37,12 @@ internal static class MdWriter
     public static ChipWriteResult Write(MusicalTimeline source, ConversionOptions options)
     {
         var timeline = source.ToGrid();
+        var arrangement = source.Source == SoundChip.SnesDsp ? FmArrangement.Arrange(timeline) : null;
+        timeline = arrangement?.Timeline ?? timeline;
         var frames = timeline.Frames;
         var events = new List<MdEvent>();
         var sequence = 0;
-        var upgradeDrums = options.MegaDriveDrums == MegaDriveDrums.Kit;
+        var upgradeDrums = arrangement is null && options.MegaDriveDrums == MegaDriveDrums.Kit;
         var sourceToneCount = frames.Count > 0 ? frames.Max(frame => frame.ToneCount) : 3;
 
         List<byte> pcmBank;
@@ -51,7 +53,14 @@ internal static class MdWriter
         MdDrumPlan? drumPlan = null;
 
         // 1. Build CH6 DAC bank and schedule DAC / FM percussion depending on drum mode.
-        if (upgradeDrums)
+        if (source.Percussion.Count > 0)
+        {
+            hasDac = true;
+            dacHits = source.Percussion.Count;
+            dacSamples = source.Percussion.Select(hit => hit.Waveform).Distinct().Count();
+            pcmBank = SchedulePercussion(source, events, ref sequence);
+        }
+        else if (upgradeDrums)
         {
             var spareBeforeDac = Math.Max(0, 5 - sourceToneCount);
             drumPlan = MdDrumClassifier.Plan(
@@ -63,9 +72,6 @@ internal static class MdWriter
             hasDac = pcmBank.Count > 0 && dacHits > 0;
             if (hasDac)
             {
-                events.Add(MdEvent.Ym(0, sequence++, 0, 0x2B, 0x80));
-                events.Add(MdEvent.Ym(0, sequence++, 0, 0x2A, 0x80));
-                events.Add(MdEvent.Ym(0, sequence++, 1, 0xB6, 0xC0));
                 ScheduleKitDacPlayback(timeline, drumPlan, kitEntries, verbatimEntries, events, ref sequence);
             }
         }
@@ -76,12 +82,15 @@ internal static class MdWriter
             hasDac = pcmBank.Count > 0 && dacHits > 0;
             if (hasDac)
             {
-                // Enable CH6 DAC mode (0x2B = 0x80), center the DAC at silence (0x2A = 0x80), and pan CH6 L+R.
-                events.Add(MdEvent.Ym(0, sequence++, 0, 0x2B, 0x80));
-                events.Add(MdEvent.Ym(0, sequence++, 0, 0x2A, 0x80));
-                events.Add(MdEvent.Ym(0, sequence++, 1, 0xB6, 0xC0));
                 ScheduleDacPlayback(timeline, dacEntries, events, ref sequence);
             }
+        }
+
+        if (hasDac)
+        {
+            events.Add(MdEvent.Ym(0, sequence++, 0, 0x2B, 0x80));
+            events.Add(MdEvent.Ym(0, sequence++, 0, 0x2A, 0x80));
+            events.Add(MdEvent.Ym(0, sequence++, 1, 0xB6, 0xC0));
         }
 
         // 2. Map tonal voices onto YM2612 FM channels (0..4 if DAC uses CH6, else 0..5).
@@ -89,6 +98,7 @@ internal static class MdWriter
         var toneCount = Math.Min(maxFmChannels, sourceToneCount);
         var fmStates = Enumerable.Range(0, toneCount).Select(_ => new FmChannelState()).ToArray();
         var fmSounded = false;
+        var mixGain = arrangement == null ? 1.0 : SpcMixGain(frames);
 
         // 2b. Place upgraded FM hi-hats and toms on spare FM channels (CH4 / CH5), never stealing melodic channels.
         if (drumPlan is not null)
@@ -128,7 +138,16 @@ internal static class MdWriter
 
             for (var ch = 0; ch < toneCount; ch++)
             {
+                // On a repeat the chip still holds the last frame. Re-establish
+                // the six slots here, including those silent at the loop point.
+                if (arrangement is not null && index == timeline.LoopFrame)
+                {
+                    events.Add(MdEvent.Ym(sample, sequence++, 0, 0x28, ch < 3 ? ch : ch + 1));
+                    fmStates[ch] = new FmChannelState();
+                }
                 var voice = ch < frame.ToneCount ? frame.Tone(ch) : default;
+                if (mixGain < 1 && voice.Playing)
+                    voice = voice with { Amplitude = voice.LinearLevel * mixGain };
                 fmSounded |= UpdateFmChannel(events, ref sequence, sample, ch, voice, fmStates[ch], upgradeDrums);
             }
 
@@ -214,6 +233,14 @@ internal static class MdWriter
             Silent = !fmSounded && !noiseSounds && !hasDac && !fmDrumsSounded,
             RegisterWrites = writer.RegisterWrites,
         };
+        if (arrangement?.Stats is { } stats)
+        {
+            result.Sections["polyphony"] = stats.ToJson();
+            var hits = frames.SelectMany(frame => frame.AllTones!).Where(t => t.Retriggered && FmArrangement.IsDrum(t.Timbre));
+            result.Output["fm_percussion"] = new JsonObject(hits.GroupBy(t => t.Timbre)
+                .Select(g => KeyValuePair.Create(g.Key.ToString().ToLowerInvariant(), (JsonNode?)JsonValue.Create(g.Count()))));
+            if (stats.ToWarning(SoundChip.MegaDriveYm2612) is { } warning) result.Warnings.Add(warning);
+        }
         result.Output["ticks"] = frames.Count;
         result.Output["loop_tick"] = timeline.LoopFrame;
 
@@ -317,14 +344,26 @@ internal static class MdWriter
             pan = 0xC0;
         }
 
-        var noteOn = !state.Active || voice.Retriggered;
+        var role = IsSpcPatch(voice.Timbre) ? voice.Timbre : (Timbre?)null;
+        var noteOn = !state.Active || voice.Retriggered || state.Role != role;
         if (noteOn && state.Active)
         {
             events.Add(MdEvent.Ym(sample, sequence++, 0, 0x28, keyCode));
         }
 
-        if (!state.Initialized)
+        if (role != null)
         {
+            if (state.Role != voice.Timbre)
+            {
+                InitSpcChannel(events, ref sequence, sample, port, chOffset, voice.Timbre);
+                state.CarrierTl = -1;
+                state.Role = voice.Timbre;
+            }
+        }
+        else if (!state.Initialized || state.Role != null)
+        {
+            state.Role = null;
+            state.CarrierTl = -1;
             InitFmChannel(events, ref sequence, sample, port, chOffset, patch);
             state.Initialized = true;
             state.Patch = patch;
@@ -355,8 +394,8 @@ internal static class MdWriter
 
         if (noteOn)
         {
-            // Key-on S1 (bit 4) and S4 (bit 7): modulator + sole carrier in Algorithm 2.
-            events.Add(MdEvent.Ym(sample, sequence++, 0, 0x28, 0x90 | keyCode));
+            // SPC instruments use all four operators, the simpler patches use S1 and S4.
+            events.Add(MdEvent.Ym(sample, sequence++, 0, 0x28, (state.Role != null ? 0xF0 : 0x90) | keyCode));
         }
 
         state.Active = true;
@@ -397,6 +436,11 @@ internal static class MdWriter
         if (state.CarrierTl != tl)
         {
             events.Add(MdEvent.Ym(sample, sequence++, port, 0x4C + chOffset, tl & 0x7F));
+            if (state.Role is Timbre.Snare or Timbre.Cymbal)
+            {
+                var attack = Math.Min(127, tl + (state.Role == Timbre.Snare ? 5 : 4));
+                events.Add(MdEvent.Ym(sample, sequence++, port, 0x48 + chOffset, attack));
+            }
             state.CarrierTl = tl;
         }
     }
@@ -422,6 +466,7 @@ internal static class MdWriter
 
     private static FmPatch SelectPatch(ToneVoice voice) => voice.Timbre switch
     {
+        Timbre.Noise => new FmPatch(7, 13, 2),
         Timbre.Triangle => PatchTriangle,
         Timbre.Wave => PatchWave,
         Timbre.Square => PatchPulse50,
@@ -985,6 +1030,7 @@ internal static class MdWriter
         public bool Initialized;
         public bool Active;
         public FmPatch Patch;
+        public Timbre? Role;
         public int FNum = -1;
         public int Block = -1;
         public int CarrierTl = -1;

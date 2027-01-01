@@ -68,10 +68,10 @@ internal static class NesWriter
                 statusWritten = true;
             }
 
-            UpdatePulse(writes, sample, 0x00, pulses[0], pulse1Voice, volumeGain, stats);
-            UpdatePulse(writes, sample, 0x04, pulses[1], pulse2Voice, volumeGain, stats);
+            UpdatePulse(writes, sample, 0x00, pulses[0], pulse1Voice, volumeGain, stats, timeline.Source == SoundChip.SnesDsp);
+            UpdatePulse(writes, sample, 0x04, pulses[1], pulse2Voice, volumeGain, stats, timeline.Source == SoundChip.SnesDsp);
             UpdateTriangle(writes, sample, triangle, triangleVoice, stats);
-            UpdateNoise(writes, sample, noise, frame.Noise, volumeGain, stats);
+            UpdateNoise(writes, sample, noise, frame.Noise, timeline.Source == SoundChip.SnesDsp ? 1 : volumeGain, stats);
 
             if (frame.Dmc is { Started: true, Sample: { } sampleRef } && dmcPlan.Entries.TryGetValue(sampleRef, out var dmcEntry))
             {
@@ -193,6 +193,7 @@ internal static class NesWriter
             {
                 SoundChip.GameBoyDmg => new ConversionWarning(WarningCodes.Timbre, "The Game Boy wave table has no NES equivalent; it plays with the fixed 2A03 triangle waveform, at one volume."),
                 SoundChip.MegaDriveYm2612 => new ConversionWarning(WarningCodes.Timbre, "Mega Drive FM timbres play with 2A03 pulses and the fixed-volume triangle."),
+                SoundChip.SnesDsp => new ConversionWarning(WarningCodes.Timbre, "The NES triangle plays its SPC part at fixed volume."),
                 _ => new ConversionWarning(WarningCodes.Timbre, $"SN76489 tone {triangleSource} plays on the 2A03 triangle, which has its own waveform and no volume control."),
             });
         }
@@ -242,7 +243,7 @@ internal static class NesWriter
         }
     }
 
-    private static void UpdatePulse(List<RegisterWrite> writes, int sample, int register, Channel channel, ToneVoice voice, double volumeGain, Stats stats)
+    private static void UpdatePulse(List<RegisterWrite> writes, int sample, int register, Channel channel, ToneVoice voice, double volumeGain, Stats stats, bool preservePhase)
     {
         if (!voice.Addressed)
         {
@@ -277,7 +278,12 @@ internal static class NesWriter
         if (voice.FrequencyHz > 0 && channel.Period != period)
         {
             writes.Add(new RegisterWrite(sample, register + 2, period & 0xFF));
-            writes.Add(new RegisterWrite(sample, register + 3, 0xF8 | ((period >> 8) & 0x07)));
+            // Writing the high byte also restarts the pulse sequencer. Let
+            // vibrato run continuously while it stays in the same page.
+            if (!preservePhase || channel.Period >> 8 != period >> 8)
+            {
+                writes.Add(new RegisterWrite(sample, register + 3, 0xF8 | ((period >> 8) & 0x07)));
+            }
             channel.Period = period;
             stats.PulsePeriods++;
         }
@@ -369,13 +375,13 @@ internal static class NesWriter
     // The 2A03 triangle has no volume control, a fixed loud output (roughly equal to a full-scale
     // pulse), and half the pitch resolution. For SN76489 (three identical square waves), keep <= 2
     // active voices on the pulses and, when all three sound, pick the lowest, loudest, steadiest
-    // voice for the triangle. For Mega Drive, PolyphonyReducer already assigned lead/harmony/bass
-    // to slots 0/1/2 (keeping <= 2 voices off slot 2). For both sources, whenever the triangle
-    // sounds, lift the pulses and noise to match its fixed level, capped at the 95th percentile so
+    // voice for the triangle. For Mega Drive and SPC, PolyphonyReducer already assigned lead/harmony/bass
+    // to slots 0/1/2 (keeping <= 2 voices off slot 2). Whenever the triangle
+    // sounds, lift the pulses and (except on SPC) noise to match its fixed level, capped at the 95th percentile so
     // only isolated peaks clip.
     private static (int[] ToneMapping, double VolumeGain) PlanAssignment(MusicalTimeline timeline, bool hasDmc)
     {
-        if (timeline.Source is not (SoundChip.Sn76489 or SoundChip.MegaDriveYm2612))
+        if (timeline.Source is not (SoundChip.Sn76489 or SoundChip.MegaDriveYm2612 or SoundChip.SnesDsp))
         {
             return ([0, 1, 2], 1.0);
         }
@@ -402,7 +408,7 @@ internal static class NesWriter
         }
 
         var triangleScale = hasDmc ? DmcTriangleScale : 1.0;
-        if (timeline.Source == SoundChip.MegaDriveYm2612)
+        if (timeline.Source is SoundChip.MegaDriveYm2612 or SoundChip.SnesDsp)
         {
             if (levels[2].Count == 0)
             {
@@ -410,11 +416,17 @@ internal static class NesWriter
             }
 
             var triangleRms = Math.Sqrt(levels[2].Average(level => level * level));
-            var mdOtherLevels = new List<double>(levels[0].Count + levels[1].Count + noiseLevels.Count);
-            mdOtherLevels.AddRange(levels[0]);
-            mdOtherLevels.AddRange(levels[1]);
-            mdOtherLevels.AddRange(noiseLevels);
-            return ([0, 1, 2], ComputeTriangleGain(triangleRms, mdOtherLevels, triangleScale, allowAttenuate: hasDmc));
+            var pulseLevels = new List<double>(levels[0].Count + levels[1].Count + noiseLevels.Count);
+            pulseLevels.AddRange(levels[0]);
+            pulseLevels.AddRange(levels[1]);
+            // SPC voices already include the DSP master volume. Balance
+            // the pulses against the fixed triangle before DMC ducking.
+            if (timeline.Source == SoundChip.SnesDsp)
+            {
+                return ([0, 1, 2], triangleScale * ComputeTriangleGain(triangleRms, pulseLevels, 1, allowAttenuate: false));
+            }
+            pulseLevels.AddRange(noiseLevels);
+            return ([0, 1, 2], ComputeTriangleGain(triangleRms, pulseLevels, triangleScale, allowAttenuate: hasDmc));
         }
 
         var active = Enumerable.Range(0, 3).Where(channel => levels[channel].Count > 0).ToArray();

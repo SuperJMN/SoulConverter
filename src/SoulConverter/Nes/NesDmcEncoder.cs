@@ -81,15 +81,17 @@ internal static class NesDmcEncoder
             return plan;
         }
 
-        var analyses = Dpcm.AnalyzeAll(timeline.Log.DpcmRom, triggers, roleOverrides, timeline.PcmSamples);
+        // SPC has already separated the BRR percussion from the melodic instruments.
+        var analyses = timeline.Source == SoundChip.SnesDsp ? null : Dpcm.AnalyzeAll(timeline.Log.DpcmRom, triggers, roleOverrides, timeline.PcmSamples);
         var payloadLookup = new Dictionary<PayloadKey, (int Address, int AddressByte, int LengthByte)>();
         var nextAddress = DmcBaseAddress;
         var resolved = new Dictionary<SampleRef, NesDmcEntry?>();
 
         foreach (var sample in triggers)
         {
-            var analysis = analyses[sample];
-            if (analysis.Role == DpcmRole.Artifact || analysis.Decoded.Waveform.Length == 0)
+            var analysis = analyses?[sample];
+            var decoded = analysis?.Decoded ?? timeline.PcmSamples![sample];
+            if (analysis?.Role == DpcmRole.Artifact || decoded.Waveform.Length == 0)
             {
                 plan.SkippedArtifacts++;
                 continue;
@@ -98,7 +100,7 @@ internal static class NesDmcEncoder
             plan.PlayableHits++;
             if (!resolved.TryGetValue(sample, out var entry))
             {
-                entry = AllocateSample(analysis.Decoded, payloadLookup, plan.Blocks, ref nextAddress);
+                entry = AllocateSample(decoded, payloadLookup, plan.Blocks, ref nextAddress);
                 resolved[sample] = entry;
                 if (entry is not null)
                 {
@@ -191,7 +193,7 @@ internal static class NesDmcEncoder
                 {
                     var sampleValue = SampleAt(waveform, bitIndex * step, step, maxIndex) * invPeak;
                     var shaped = drive > 1.01 ? Math.Tanh(sampleValue * drive) * normFactor : sampleValue;
-                    target = InitialLevel + (shaped * 63.0);
+                    target = InitialLevel + (shaped * 63.0 * decoded.PeakGain);
                 }
                 else
                 {

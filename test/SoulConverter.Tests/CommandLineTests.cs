@@ -74,6 +74,21 @@ public sealed class CommandLineTests : IDisposable
         Assert.Equal(chip, VgmConverter.DetectChip(File.ReadAllBytes(At($"tune.{suffix}.vgm"))));
     }
 
+    [Theory]
+    [InlineData("nes", "nes", SoundChip.Nes2A03)]
+    [InlineData("gb", "gb", SoundChip.GameBoyDmg)]
+    [InlineData("md", "md", SoundChip.MegaDriveYm2612)]
+    [InlineData("sms", "sms", SoundChip.Sn76489)]
+    [InlineData("gg", "sms", SoundChip.Sn76489)]
+    public void A_directory_of_snapshots_can_target_each_console(string name, string suffix, SoundChip chip)
+    {
+        Source("theme.SPC", SpcTests.Snapshot());
+
+        Assert.Equal(0, Run("convert", directory, "--to", name, "--quiet"));
+
+        Assert.Equal(chip, VgmConverter.DetectChip(File.ReadAllBytes(At($"theme.{suffix}.vgm"))));
+    }
+
     [Fact]
     public void A_master_system_log_needs_its_target_named()
     {

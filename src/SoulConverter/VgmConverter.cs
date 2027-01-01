@@ -3,12 +3,13 @@ using System.Text.Json.Nodes;
 using SoulConverter.Analysis;
 using SoulConverter.Model;
 using SoulConverter.Vgm;
+using SoulConverter.Spc;
 
 namespace SoulConverter;
 
 /// <summary>
-/// Converts VGM music and sound-effect logs between the NES 2A03, the Game Boy DMG and the
-/// SN76489, any of them to any other. Everything happens in memory: bytes in, bytes and warnings
+/// Converts VGM/VGZ logs and Super NES SPC snapshots to NES, Game Boy, Sega PSG and
+/// Mega Drive logs. Everything happens in memory: bytes in, bytes and warnings
 /// out, nothing printed and no files touched.
 /// </summary>
 public static class VgmConverter
@@ -17,11 +18,11 @@ public static class VgmConverter
     private const double ActivityWarnAgreement = 0.9;
 
     /// <summary>
-    /// Converts <paramref name="source"/>, a VGM or gzipped VGZ log of one of the supported chips
+    /// Converts <paramref name="source"/>, an SPC snapshot or a VGM/VGZ log of one of the supported chips
     /// (found from its header), into a log for <paramref name="target"/>. A source that already
     /// drives <paramref name="target"/> is returned as it is.
     /// </summary>
-    /// <exception cref="VgmFormatException">The source is not a readable VGM log.</exception>
+    /// <exception cref="VgmFormatException">The source is not a readable VGM log or SPC snapshot.</exception>
     /// <exception cref="UnsupportedChipException">The source drives a chip that is not supported.</exception>
     public static ConversionResult Convert(ReadOnlyMemory<byte> source, SoundChip target, ConversionOptions? options = null)
     {
@@ -36,10 +37,19 @@ public static class VgmConverter
 
         var name = options.SourceName ?? "<memory>";
         var data = VgmLogReader.Decompress(source.Span);
-        var log = VgmLogReader.Read(data, name);
-        options = ResolveTickRate(log, options);
-        var reader = ChipFormats.For(log.Chip);
-        var timeline = reader.Read(log, options);
+        if (target == SoundChip.SnesDsp) throw new UnsupportedChipException("SPC is an input format only");
+        MusicalTimeline timeline;
+        if (SpcReader.Recognize(data, name))
+        {
+            timeline = SpcReader.Read(data, name, options.TickHz, target, options.SpcUseDac);
+        }
+        else
+        {
+            var input = VgmLogReader.Read(data, name);
+            options = ResolveTickRate(input, options);
+            timeline = ChipFormats.For(input.Chip).Read(input, options);
+        }
+        var log = timeline.Log;
 
         if (log.Chip == target)
         {
@@ -56,6 +66,11 @@ public static class VgmConverter
                 $"the converted log never sounds: nothing the {log.Chip.DisplayName()} log plays can play on the {target.DisplayName()}"));
         }
 
+        if (log.Chip == SoundChip.SnesDsp)
+        {
+            warnings.Add(new ConversionWarning(WarningCodes.Timbre,
+                "SPC sample pitches and envelopes are estimated. Echo and pitch modulation are omitted."));
+        }
         warnings.AddRange(written.Warnings);
 
         var settings = new JsonObject
@@ -63,7 +78,8 @@ public static class VgmConverter
             ["tick_hz"] = options.TickHz,
             ["volume_mode"] = options.VolumeMode == VolumeMode.Envelope ? "envelope" : "retrigger",
             ["transpose_out_of_range"] = options.TransposeOutOfRange,
-            ["dpcm"] = Dmg.Preset.For(options.Dpcm).Name,
+            ["dpcm"] = log.Chip == SoundChip.SnesDsp && target == SoundChip.Nes2A03 && written.Sections.ContainsKey("dmc")
+                ? "native" : Dmg.Preset.For(options.Dpcm).Name,
         };
         if (target == SoundChip.MegaDriveYm2612)
         {
@@ -86,7 +102,13 @@ public static class VgmConverter
         var metrics = new JsonObject();
         if (options.Analyze)
         {
-            var sourceRender = reader.Render(log, timeline.OnGrid ? timeline : null, options.TickHz);
+            if (log.Chip == SoundChip.SnesDsp)
+            {
+                settings["analysis_reference"] = "three-tone synthesis of the SPC arrangement";
+            }
+            var sourceRender = log.Chip == SoundChip.SnesDsp
+                ? TimelineSynth.Render(PolyphonyReducer.Reduce(timeline).Timeline)
+                : ChipFormats.For(log.Chip).Render(log, timeline.OnGrid ? timeline : null, options.TickHz);
             var targetRender = writer.Render(VgmLogReader.Read(written.Vgm, "<converted>"), null, options.TickHz, directTones: true);
             sourceAudio = sourceRender.Samples;
             targetAudio = targetRender.Samples;
@@ -108,18 +130,22 @@ public static class VgmConverter
     }
 
     /// <summary>Converts a log read from <paramref name="source"/> to the end.</summary>
-    /// <exception cref="VgmFormatException">The source is not a readable VGM log, or is too large.</exception>
+    /// <exception cref="VgmFormatException">The source is not a readable VGM log or SPC snapshot, or is too large.</exception>
     public static ConversionResult Convert(Stream source, SoundChip target, ConversionOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(source);
         return Convert(VgmLogReader.ReadAtMost(source), target, options);
     }
 
-    /// <summary>The chip a VGM or gzipped VGZ log drives, from its header.</summary>
-    /// <exception cref="VgmFormatException">The source is not a readable VGM log.</exception>
+    /// <summary>The chip an SPC snapshot or a VGM/VGZ log drives, from its header.</summary>
+    /// <exception cref="VgmFormatException">The source is not a readable VGM log or SPC snapshot.</exception>
     /// <exception cref="UnsupportedChipException">The source drives a chip that is not supported.</exception>
-    public static SoundChip DetectChip(ReadOnlyMemory<byte> source, string? sourceName = null) =>
-        VgmLogReader.DetectChip(VgmLogReader.Decompress(source.Span), sourceName ?? "<memory>");
+    public static SoundChip DetectChip(ReadOnlyMemory<byte> source, string? sourceName = null)
+    {
+        var data = VgmLogReader.Decompress(source.Span);
+        var name = sourceName ?? "<memory>";
+        return SpcReader.Recognize(data, name) ? SoundChip.SnesDsp : VgmLogReader.DetectChip(data, name);
+    }
 
     /// <summary>
     /// The distinct DPCM or YM2612 DAC samples a NES 2A03 or Mega Drive log plays, decoded, with
@@ -129,7 +155,9 @@ public static class VgmConverter
     public static IReadOnlyList<DpcmSample> AnalyzeDpcm(ReadOnlyMemory<byte> source, ConversionOptions? options = null)
     {
         options ??= ConversionOptions.Default;
-        var log = VgmLogReader.Read(VgmLogReader.Decompress(source.Span), options.SourceName ?? "<memory>");
+        var data = VgmLogReader.Decompress(source.Span);
+        if (SpcReader.Recognize(data, options.SourceName ?? "<memory>")) return [];
+        var log = VgmLogReader.Read(data, options.SourceName ?? "<memory>");
         if (log.Chip is not (SoundChip.Nes2A03 or SoundChip.MegaDriveYm2612))
         {
             return [];
@@ -179,7 +207,7 @@ public static class VgmConverter
                 ["system"] = log.Chip.DisplayName(),
                 ["bytes"] = data.Length,
                 ["duration_seconds"] = Math.Round(log.DurationSeconds, 3),
-                ["register_writes"] = log.Writes.Count,
+                ["register_writes"] = log.DspWriteCount ?? log.Writes.Count,
                 ["commands"] = Commands(data),
                 ["unchanged"] = true,
             },
@@ -195,11 +223,11 @@ public static class VgmConverter
         ["name"] = name,
         ["system"] = log.Chip.DisplayName(),
         ["clock_hz"] = log.ClockHz,
-        ["vgm_version"] = log.VersionText,
+        ["vgm_version"] = log.Chip == SoundChip.SnesDsp ? null : log.VersionText,
         ["total_samples"] = log.TotalSamples,
         ["duration_seconds"] = Math.Round(log.DurationSeconds, 3),
         ["loop_sample"] = log.LoopSample,
-        ["register_writes"] = log.Writes.Count,
+        ["register_writes"] = log.DspWriteCount ?? log.Writes.Count,
     };
 
     private static JsonObject OutputSection(ChipWriteResult written, SoundChip target)

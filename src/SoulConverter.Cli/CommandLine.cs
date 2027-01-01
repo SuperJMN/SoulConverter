@@ -11,13 +11,13 @@ namespace SoulConverter.Cli;
 /// </summary>
 public static class CommandLine
 {
-    private static readonly string[] SourceExtensions = [".vgm", ".vgz"];
+    private static readonly string[] SourceExtensions = [".vgm", ".vgz", ".spc"];
 
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
     private const string Usage =
         """
-        usage: soulconverter convert INPUT [-o OUT] [--to auto|nes|gb|sms|md] [--tick-hz N]
+        usage: soulconverter convert INPUT [-o OUT] [--to auto|nes|gb|sms|gg|md] [--tick-hz N]
                                      [--volume-mode envelope|retrigger] [--no-transpose]
                                      [--dpcm off|safe|balanced|full] [--variants]
                                      [--dpcm-role ADDR=ROLE]... [--dpcm-dump DIR]
@@ -27,7 +27,7 @@ public static class CommandLine
 
         Converts VGM/VGZ logs between the NES 2A03 (nes), the Game Boy DMG (gb), the
         SN76489 of the Master System and Game Gear (sms) and the Sega Mega Drive
-        YM2612 + SN76489 (md). INPUT is a file or a directory.
+        YM2612 + SN76489 (md). INPUT is a VGM, VGZ, SPC or directory.
         --volume-mode defaults to envelope on gb, fitting DMG hardware envelopes to
         software fades; use retrigger for exact per-tick volume writes.
         --dpcm / --variants re-synthesise NES DPCM and Mega Drive DAC percussion on gb
@@ -142,6 +142,7 @@ public static class CommandLine
         {
             SoundChip.Nes2A03 => SoundChip.GameBoyDmg,
             SoundChip.GameBoyDmg => SoundChip.Nes2A03,
+            SoundChip.SnesDsp => throw new ArgumentException("SPC requires --to nes, gb, sms, gg or md"),
             SoundChip.Sn76489 => throw new ArgumentException("an SN76489 log has multiple possible targets; say which with --to nes, --to gb or --to md"),
             _ => throw new ArgumentException("a Mega Drive log has multiple possible targets; say which with --to nes, --to gb or --to sms"),
         };
@@ -254,6 +255,7 @@ public static class CommandLine
         SoundChip.Nes2A03 => "nes",
         SoundChip.GameBoyDmg => "gb",
         SoundChip.MegaDriveYm2612 => "md",
+        SoundChip.SnesDsp => "spc",
         _ => "sms",
     };
 
@@ -353,7 +355,7 @@ public static class CommandLine
                             "gb" => SoundChip.GameBoyDmg,
                             "sms" or "gg" => SoundChip.Sn76489,
                             "md" or "genesis" or "ym2612" => SoundChip.MegaDriveYm2612,
-                            var other => throw new ArgumentException($"--to expects auto, nes, gb, sms or md, got '{other}'"),
+                            var other => throw new ArgumentException($"--to expects auto, nes, gb, sms, gg or md, got '{other}'"),
                         };
                         break;
                     case "--tick-hz":

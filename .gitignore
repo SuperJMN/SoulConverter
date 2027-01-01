@@ -9,6 +9,7 @@ out/
 *.wav
 *.png
 *.vgz
+*.spc
 *.vgm
 __pycache__/
 *.pyc

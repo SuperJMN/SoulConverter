@@ -6,7 +6,7 @@ using SoulConverter.Vgm;
 namespace SoulConverter.Dmg;
 
 /// <summary>A DPCM sample decoded to a normalised waveform.</summary>
-internal sealed record DecodedSample(SampleRef Ref, float[] Waveform, double RateHz)
+internal sealed record DecodedSample(SampleRef Ref, float[] Waveform, double RateHz, double PeakGain = 1)
 {
     public double DurationSeconds => Waveform.Length / RateHz;
 }

@@ -52,6 +52,9 @@ public sealed record ConversionOptions
     /// </summary>
     public MegaDriveDrums MegaDriveDrums { get; init; } = MegaDriveDrums.Faithful;
 
+    /// <summary>Use the YM2612 DAC for sampled SPC percussion. Disable for FM-only players.</summary>
+    public bool SpcUseDac { get; init; } = true;
+
     /// <summary>
     /// Also render both logs and measure how alike they sound: fills <see cref="ConversionResult.SourceAudio"/>,
     /// <see cref="ConversionResult.TargetAudio"/> and the report's metrics. Off by default because

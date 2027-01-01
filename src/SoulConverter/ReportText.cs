@@ -13,10 +13,11 @@ public static class ReportText
         var source = report["source"]!.AsObject();
         var output = report["output"]!.AsObject();
         var settings = report["settings"]!.AsObject();
+        var format = source["vgm_version"] is null ? "SPC" : $"VGM {Text(source["vgm_version"])}";
         var lines = new List<string>
         {
             $"source : {Text(source["name"])}",
-            Line($"         VGM {Text(source["vgm_version"])}, {Text(source["system"])} @ {Int(source["clock_hz"])} Hz, {Number(source["duration_seconds"]):0.00}s, {Int(source["register_writes"])} writes")
+            Line($"         {format}, {Text(source["system"])} @ {Int(source["clock_hz"])} Hz, {Number(source["duration_seconds"]):0.00}s, {Int(source["register_writes"])} writes")
                 + (source["loop_sample"] is { } loop && loop.GetValue<int>() != 0 ? $", loop @ sample {loop.GetValue<int>()}" : string.Empty),
             Line($"output : {Text(output["system"])}, {Int(output["bytes"])} bytes, {Number(output["duration_seconds"]):0.00}s, {Int(output["register_writes"])} writes, commands {string.Join(' ', output["commands"]!.AsArray().Select(Text))}"),
         };
@@ -38,6 +39,10 @@ public static class ReportText
         }
 
         lines.Add(settingsLine);
+        if (settings["analysis_reference"] is { } reference)
+        {
+            lines.Add($"reference: {Text(reference)}");
+        }
 
         var metrics = report["metrics"] as JsonObject is { Count: > 0 } measured ? measured : null;
         if (report["channels"] is JsonObject channels)

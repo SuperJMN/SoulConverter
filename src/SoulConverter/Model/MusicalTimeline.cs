@@ -3,6 +3,8 @@ using SoulConverter.Vgm;
 
 namespace SoulConverter.Model;
 
+internal readonly record struct PcmHit(int Sample, float[] Waveform, double Rate, double Gain);
+
 /// <summary>What a tone voice sounds like when its chip plays it.</summary>
 internal enum Timbre
 {
@@ -20,6 +22,17 @@ internal enum Timbre
 
     /// <summary>An FM-synthesised tone (YM2612).</summary>
     Fm,
+
+    /// <summary>An unpitched hit assigned to an FM slot.</summary>
+    Noise,
+
+    // Instrument roles in a six-channel FM arrangement.
+    Brass,
+    Strings,
+    Bass,
+    Kick,
+    Snare,
+    Cymbal,
 }
 
 /// <summary>
@@ -198,6 +211,8 @@ internal sealed class MusicalTimeline
     /// <summary>Pre-decoded PCM samples keyed by <see cref="SampleRef"/>, e.g. from YM2612 channel 6 DAC.</summary>
     public IReadOnlyDictionary<SampleRef, DecodedSample>? PcmSamples { get; init; }
 
+    public IReadOnlyList<PcmHit> Percussion { get; init; } = [];
+
     /// <summary>True when any frame carries more than the 3 tonal voices of 8-bit PSGs.</summary>
     public bool HasMultiVoice => Frames.Any(frame => frame.AllTones is { Count: > 3 });
 
@@ -285,7 +300,7 @@ internal sealed class MusicalTimeline
             OnGrid = true,
             LoopFrame = Log.LoopSample is { } loop ? Math.Min(tickCount - 1, (int)Math.Round(loop / samplesPerTick)) : null,
             TotalSamples = TotalSamples,
-            PcmSamples = PcmSamples,
+            PcmSamples = PcmSamples, Percussion = Percussion,
         };
     }
 }

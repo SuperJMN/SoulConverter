@@ -26,6 +26,98 @@ public sealed class SpcTests
         return data;
     }
 
+    // Two steady 500/250 Hz BRR test tones. The lower voice starts
+    // after 250 ms, so per-frame normalization would pump the first one.
+    private static byte[] TwoLevels(byte upper, byte lower)
+    {
+        var data = Snapshot();
+        var dsp = data.AsSpan(0x10100);
+        dsp[0x70] = dsp[0x71] = upper;
+        dsp[0] = dsp[1] = lower;
+        dsp[7] = 127;
+        dsp[3] = 2;
+        byte[] code = [
+            0x8f, 200, 0xfa, 0x8f, 1, 0xf1,
+            0xcd, 10, 0xe4, 0xfd, 0xf0, 0xfc, 0x1d, 0xd0, 0xf9,
+            0x8f, 0x4c, 0xf2, 0x8f, 1, 0xf3, 0xff,
+        ];
+        code.CopyTo(data, 0x306);
+        return data;
+    }
+
+    [Theory]
+    [InlineData(SoundChip.Sn76489, VolumeMode.Envelope)]
+    [InlineData(SoundChip.GameBoyDmg, VolumeMode.Envelope)]
+    [InlineData(SoundChip.GameBoyDmg, VolumeMode.Retrigger)]
+    public void Quiet_parts_share_one_gain_with_the_louder_entrance(SoundChip target, VolumeMode mode)
+    {
+        var result = VgmConverter.Convert(TwoLevels(13, 26), target, new ConversionOptions { VolumeMode = mode });
+        var frames = ScoreDecoder.Decode(target, result.Vgm);
+
+        Assert.False(frames[8][1].Playing);
+        Assert.Equal(frames[8][0], frames[25][0]);
+        Assert.InRange(frames[25][0].Volume, 7, 8);
+        Assert.Equal(15, frames[25][1].Volume);
+    }
+
+    [Theory]
+    [InlineData(SoundChip.Sn76489)]
+    [InlineData(SoundChip.GameBoyDmg)]
+    public void A_full_scale_entrance_leaves_the_quiet_part_alone(SoundChip target)
+    {
+        var result = VgmConverter.Convert(TwoLevels(13, 64), target);
+        var frames = ScoreDecoder.Decode(target, result.Vgm);
+
+        Assert.InRange(frames[8][0].Volume, 2.9, 3.1);
+        Assert.Equal(frames[8][0], frames[25][0]);
+        Assert.Equal(15, frames[25][1].Volume);
+    }
+
+    [Theory]
+    [InlineData(SoundChip.Sn76489)]
+    [InlineData(SoundChip.GameBoyDmg)]
+    public void A_very_soft_duet_keeps_its_dynamics_below_full_scale(SoundChip target)
+    {
+        var result = VgmConverter.Convert(TwoLevels(5, 13), target);
+        var frame = ScoreDecoder.Decode(target, result.Vgm)[25];
+
+        Assert.InRange(frame[0].Volume, 2, 3);
+        Assert.InRange(frame[1].Volume, 7, 8);
+    }
+
+    [Theory]
+    [InlineData(SoundChip.Sn76489)]
+    [InlineData(SoundChip.GameBoyDmg)]
+    public void A_full_scale_noise_hit_also_limits_the_gain(SoundChip target)
+    {
+        var data = TwoLevels(13, 26);
+        var dsp = data.AsSpan(0x10100);
+        dsp[0x10] = dsp[0x11] = dsp[0x17] = 127;
+        dsp[0x3d] = 2;
+        dsp[0x6c] = 0x18;
+        data[0x304] = 0x82;
+
+        var result = VgmConverter.Convert(data, target);
+        var frame = ScoreDecoder.Decode(target, result.Vgm)[25];
+
+        Assert.Equal(15, frame[3].Volume);
+        Assert.InRange(frame[0].Volume, 2.9, 3.1);
+    }
+
+    [Theory]
+    [InlineData(SoundChip.Sn76489)]
+    [InlineData(SoundChip.GameBoyDmg)]
+    public void A_single_soft_tone_keeps_its_level(SoundChip target)
+    {
+        var data = Snapshot();
+        data[0x10170] = data[0x10171] = 13;
+
+        var result = VgmConverter.Convert(data, target);
+        var frame = ScoreDecoder.Decode(target, result.Vgm)[25];
+
+        Assert.InRange(frame[0].Volume, 2.9, 3.1);
+    }
+
     [Theory]
     [InlineData(SoundChip.Sn76489)]
     [InlineData(SoundChip.Nes2A03)]

@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
 using SoulConverter.Model;
+using SoulConverter.Spc;
 using SoulConverter.Vgm;
 
 namespace SoulConverter.Dmg;
@@ -22,10 +23,11 @@ internal static class DmgWriter
     {
         var reduction = PolyphonyReducer.Reduce(source, maxTones: 3);
         var timeline = reduction.Timeline.ToGrid();
+        var gain = SpcLevels.LinearGain(reduction);
         var preset = Preset.For(options.Dpcm);
         var plan = Allocator.Plan(timeline, timeline.Log.DpcmRom, preset, options.DpcmRoles);
         var stats = new MappingStats();
-        var ticks = Convert(timeline, options, preset.Enabled ? plan : null, stats);
+        var ticks = Convert(timeline, options, preset.Enabled ? plan : null, stats, gain);
 
         var writer = new VgmWriter(SoundChip.GameBoyDmg);
         for (var index = 0; index < ticks.Count; index++)
@@ -51,6 +53,7 @@ internal static class DmgWriter
         };
 
         result.Output["ticks"] = ticks.Count;
+        if (gain > 1) result.Output["spc_gain_db"] = 20 * Math.Log10(gain);
         result.Output["loop_tick"] = timeline.LoopFrame;
         result.Sections["dpcm"] = plan.ToReportSection(timeline.Log);
         result.Sections["dropped"] = new JsonObject { ["pcm_stream_commands"] = timeline.Log.Dropped.PcmStreamCommands };
@@ -163,8 +166,13 @@ internal static class DmgWriter
         }
     }
 
-    private static List<List<(int Register, int Value)>> Convert(MusicalTimeline timeline, ConversionOptions options, AllocationPlan? plan, MappingStats stats)
+    private static List<List<(int Register, int Value)>> Convert(MusicalTimeline timeline, ConversionOptions options, AllocationPlan? plan, MappingStats stats, double gain)
     {
+        // Fit envelopes to the same levels used by direct writes and wave playback.
+        int Level(int volume) => (int)Math.Round(volume * gain);
+        ToneVoice Tone(ToneVoice voice) => gain == 1 ? voice : voice with { Volume = Level(voice.Volume) };
+        NoiseVoice Noise(NoiseVoice voice) => gain == 1 ? voice : voice with { Volume = Level(voice.Volume) };
+
         var registers = new RegisterFile();
         var waveNibbles = timeline.Source == SoundChip.Sn76489 ? GameBoy.SquareWave : GameBoy.TriangleWave;
         var squares = new[]
@@ -177,9 +185,9 @@ internal static class DmgWriter
         var envelopeMode = options.VolumeMode == VolumeMode.Envelope;
         var transpose = options.TransposeOutOfRange;
         var clockCounts = envelopeMode ? EnvelopeFitter.BuildClockCounts(timeline.Frames) : [];
-        var ch1Samples = envelopeMode ? ExtractSamples(timeline.Frames, plan, Host.Ch1, frame => ToEnvelopeSample(frame.Tone1)) : [];
-        var ch2Samples = envelopeMode ? ExtractSamples(timeline.Frames, plan, Host.Ch2, frame => ToEnvelopeSample(frame.Tone2)) : [];
-        var ch4Samples = envelopeMode ? ExtractSamples(timeline.Frames, plan, Host.Ch4, frame => ToEnvelopeSample(frame.Noise)) : [];
+        var ch1Samples = envelopeMode ? ExtractSamples(timeline.Frames, plan, Host.Ch1, frame => ToEnvelopeSample(Tone(frame.Tone1))) : [];
+        var ch2Samples = envelopeMode ? ExtractSamples(timeline.Frames, plan, Host.Ch2, frame => ToEnvelopeSample(Tone(frame.Tone2))) : [];
+        var ch4Samples = envelopeMode ? ExtractSamples(timeline.Frames, plan, Host.Ch4, frame => ToEnvelopeSample(Noise(frame.Noise))) : [];
 
         var ticks = new List<List<(int Register, int Value)>>(timeline.Frames.Count);
         for (var index = 0; index < timeline.Frames.Count; index++)
@@ -229,22 +237,22 @@ internal static class DmgWriter
 
             if (plan is null || !plan.IsBorrowed(Host.Ch1, index))
             {
-                squares[0].Update(frame.Tone1, index, ch1Samples, clockCounts, timeline.TickHz, registers, stats, envelopeMode, transpose);
+                squares[0].Update(Tone(frame.Tone1), index, ch1Samples, clockCounts, timeline.TickHz, registers, stats, envelopeMode, transpose);
             }
 
             if (plan is null || !plan.IsBorrowed(Host.Ch2, index))
             {
-                squares[1].Update(frame.Tone2, index, ch2Samples, clockCounts, timeline.TickHz, registers, stats, envelopeMode, transpose);
+                squares[1].Update(Tone(frame.Tone2), index, ch2Samples, clockCounts, timeline.TickHz, registers, stats, envelopeMode, transpose);
             }
 
             if (plan is null || !plan.IsBorrowed(Host.Ch3, index))
             {
-                wave.Update(frame.Tone3, registers, stats, transpose);
+                wave.Update(Tone(frame.Tone3), registers, stats, transpose);
             }
 
             if (plan is null || !plan.IsBorrowed(Host.Ch4, index))
             {
-                noise.Update(frame.Noise, index, ch4Samples, clockCounts, timeline.TickHz, registers, stats, envelopeMode);
+                noise.Update(Noise(frame.Noise), index, ch4Samples, clockCounts, timeline.TickHz, registers, stats, envelopeMode);
             }
 
             if (plan is not null)
